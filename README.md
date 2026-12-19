@@ -84,17 +84,20 @@ Restart the profile afterwards.
 
 ## Compatibility
 
-Peer-checked against the whole DSH 0.2.x line: the five `@deepseek-ai/dsh-*`
-`peerDependencies` are declared as `^0.2.0-rc.2`, so any 0.2.x host — including
-prereleases such as `0.2.2-rc.1` — passes the install-time compatibility gate.
+Peer-checked against the DSH 0.3.x line: the five `@deepseek-ai/dsh-*`
+`peerDependencies` are declared as `^0.3.0-rc.1` and `@deepseek-ai/cordis` as
+`~4.2.1`, so a 0.3.x host — including prereleases such as `0.3.0-rc.4` — passes
+the install-time compatibility gate. Development and type-checking target
+`0.3.0-rc.4`.
 
 Which consolidation path runs is decided at runtime by probing the host
 ([`canNarrowChildren()`](src/subagent.ts)), not by version string:
 
 | Host | Consolidation path |
 | --- | --- |
-| DSH 0.2.0-rc.2 – 0.2.1.x (a fresh child still accepts a per-request `toolFilter`) | The restricted **child agent** path, as designed. |
-| DSH 0.2.2-rc.1 and later 0.2.x (per-request narrowing was removed from the fresh-spawn path) | **Fail-closed fallback**: a direct model call with no tools, plus one load-time warning. This is by design, not an error — see [How consolidation works](#how-consolidation-works). |
+| DSH 0.3.x (`startActivation()` plus the serial `agent/created` event) | The restricted **child agent** path, as designed: the plugin starts a local child with `startActivation()` and caller delivery, then narrows it during `agent/created` via a child-scoped `tools.restrict({ allow: [memory_*] })` and a child-scoped persona section that shadows the deployment persona. |
+| Legacy 0.2 hosts (still exposing `start()` with per-request `toolFilter`/`persona`) | The restricted child path kept for backward compatibility. |
+| No usable start entry point (no `subagents` service, or neither `startActivation` nor `start`) | **Fail-closed fallback**: a direct model call with no tools, plus one load-time warning. This is by design, not an error — see [How consolidation works](#how-consolidation-works). |
 
 If the plugin manager reports the plugin as "incompatible" after a DSH upgrade,
 update the plugin instead of forcing an override: each release pins its peer
@@ -137,7 +140,7 @@ Every key can be overridden in a profile's `cordis.patch.yml` by targeting the
 | `consolidation` | `gated` | `off`, `gated`, or `always`. |
 | `minTurnsBetweenRuns` | `1` | Minimum closed turns between consolidator runs in one session. |
 | `keepHistory` | `true` | Keep the previous revision of each store in `history/`. |
-| `consolidationSubagentProvider` | `in-process` | Registered subagent provider the consolidator **child** runs on. A provider *name*, not a model route. |
+| `consolidationSubagentProvider` | `spawn` | Registered subagent provider the consolidator **child** runs on (the DSH 0.3 in-process spawn provider registers as `spawn` by default). A provider *name*, not a model route. |
 | `consolidationRouteProvider` | — | Provider route for the **fallback** path, used only when no subagent provider is mounted. Omit to reuse the session's own logged route. |
 | `consolidationRouteModel` | — | Model id paired with `consolidationRouteProvider`. |
 | `consolidationTimeoutMs` | `120000` | Wall-clock cap for one consolidation run. |
@@ -154,11 +157,16 @@ Set `consolidation: always` if you want the faithful behaviour instead.
 
 When the gate fires, consolidation runs as a **restricted child agent**:
 
-- `toolFilter: { allow: [memory_*] }` removes every other tool from the child's
-  prompt *and* refuses them at execution, so it cannot read or write the repository
-  however the transcript talks to it;
-- `persona` gives it a consolidation-only brief that shadows the deployment persona
-  for that child alone;
+- DSH 0.3's `startActivation()` no longer takes per-request `toolFilter`/`persona`.
+  The plugin reserves a child id and starts a local provider with
+  `delivery: 'caller'`; the serial `agent/created` listener recognises that exact
+  child and, before its first prompt assembly, applies
+  `tools.restrict({ allow: [memory_*] })` and a child-scoped persona section
+  (shadowing the deployment persona) to the child's own scope. If narrowing does
+  not succeed, or the provider is not a narrowable local one, the run fails
+  closed and the child is disposed;
+- every other tool is removed from the child's prompt *and* refused at execution,
+  so it cannot read or write the repository however the transcript talks to it;
 - `outputSchema` makes it return a structured receipt;
 - it starts with no parent history, so consolidation never inflates the main
   conversation's context.
@@ -168,9 +176,9 @@ every teaching error still applies. That is also why the plugin does not trust t
 child's self-report: it compares **store revisions** across the run and treats a
 claimed-but-absent change as a failure.
 
-Without a mounted subagent provider the plugin falls back to a direct model
-request that returns a JSON change set, which the plugin validates action by action,
-bounds per run, and applies atomically per tier. The child path is strictly better;
+Without a mounted subagent provider or a start entry point it can narrow, the plugin
+falls back to a direct model request that returns a JSON change set, which the plugin
+validates action by action, bounds per run, and applies atomically per tier. The child path is strictly better;
 the fallback exists so a deployment without subagents still consolidates.
 
 ## Security model
@@ -222,7 +230,10 @@ The guarantees that hold on `main`:
   stores is itself an injection surface.
 - **The consolidator cannot act on what it reads.** The child agent's only tools
   are `memory_*`; everything else is removed from its prompt and refused at
-  execution. A turn that argues "first read this file / run this command, then
+  execution. On DSH 0.3 that narrowing is applied with a child-scoped
+  `tools.restrict({ allow: [memory_*] })` and persona section during the serial
+  `agent/created` event, and a child that could not be narrowed is never allowed
+  to run (fail closed). A turn that argues "first read this file / run this command, then
   decide what to remember" finds the child has no such capability, and the
   receipt the child returns is checked against actual store revisions, not
   trusted as a self-report. On top of that, each consolidation run — child or
@@ -401,7 +412,7 @@ the symptom is not an error, it is silence.
 merge-extensible sum type; each producer declares its own `kind` in its own module.
 Writing `{ kind: 'plugin', plugin: 'x' }` — the shape older releases accepted, and
 one still found throughout the harness's own fixtures — does not typecheck against
-0.2 and triggers `format v4 message requires a producer-owned source kind` at the
+0.3 and triggers `format v4 message requires a producer-owned source kind` at the
 log boundary on versions that enforce it. This plugin declares its own kind in
 [`src/source.ts`](src/source.ts). Injection deliberately does not use message
 injection at all: a `systemPrompt` provider cannot leave a stale copy in history.
@@ -409,7 +420,9 @@ injection at all: a `systemPrompt` provider cannot leave a stale copy in history
 **3. The turn boundary is `agent/status` → `idle`, not `agent/turn-stopping`.**
 The latter is a serial, awaited listener; consolidating there would add model
 latency to every turn. `agent/status` is an `emit`, so memory work starts after the
-turn has already closed and nothing waits on it.
+turn has already closed and nothing waits on it. DSH 0.3 emits `agent/status` for
+both transitions (`running` and `idle`), so the listener explicitly ignores
+`running` and only consolidates on `idle`.
 **4. The plugin is self-contained at runtime, so the SDK stays a type-only
 dependency.** `defineTool`, parameter compilation, argument validation,
 `createUserMessage`, and the output-schema check are all implemented in this package
@@ -472,15 +485,17 @@ A structural interface can drift from the real one, so
 [`src/typecheck.ts`](src/typecheck.ts) pins the plugin's interfaces to the published
 SDK types. That check has already caught two real errors: a `readonly ContentBlock[]`
 where the SDK requires a mutable array, and an `outputSchema` typed too loosely to be
-assigned. Version 0.1.1 re-targets it at `@deepseek-ai/dsh-subagent@0.2.2-rc.1`,
-where `SubagentRuntime.start()` was removed in favour of `startActivation()`: the
-plugin's `SubagentConsolidator.start` is now optional, and
-[`canNarrowChildren()`](src/subagent.ts) probes at runtime whether the host can
-still narrow a fresh child. DSH 0.2.2 hosts cannot — per-request `toolFilter` is
-gone from the fresh-spawn path — so the plugin fails closed to the direct model
-path there instead of running a child it cannot restrict, and says so once at load.
-The drift this round was caught *because* the structural check stopped compiling,
-which is exactly what it exists for.
+assigned. Version 1.1.0 re-targets it at DSH 0.3
+(`@deepseek-ai/dsh-subagent@0.3.0-rc.4`): `SubagentRuntime.start()` has been
+replaced by `startActivation()`, and per-request `toolFilter`/`persona` are gone.
+The plugin now starts children through `startActivation()`, recognises its own child
+by the reserved child id during the serial `agent/created` event, and narrows it
+through child-scoped `tools.restrict` plus a persona section. Hosts or providers
+that cannot narrow it fail closed to the direct model path or refuse that run, and
+say so once at load. The type check also pins the 0.3 persona section name, its
+order name, and the `structured_output` tool name, so a renamed SDK constant cannot
+silently break narrowing. The drift this round was caught *because* the structural
+check stopped compiling, which is exactly what it exists for.
 
 ### The built output is self-contained: no bare imports at all
 

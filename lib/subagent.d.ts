@@ -6,9 +6,12 @@
  * agent with its own context and its own narrowed authority". Using it buys three
  * things a hand-rolled single request cannot:
  *
- * - **Real narrowing.** `toolFilter` removes every tool but the memory ones from
- *   the child's prompt *and* refuses them at execution, so the child cannot read
- *   or write the repository no matter what the transcript talks it into.
+ * - **Real narrowing.** DSH 0.3's `startActivation()` has no per-request
+ *   `toolFilter`; the plugin reserves the child id and narrows the child in the
+ *   serial `agent/created` hook with a child-scoped `tools.restrict({ allow:
+ *   [memory_*] })` and a persona section. Every other tool disappears from the
+ *   child's prompt *and* is refused at execution, so the child cannot read or
+ *   write the repository no matter what the transcript talks it into.
  * - **No parent history.** The child starts fresh, so consolidation never inflates
  *   the main conversation's tokens, and a noisy turn cannot leak into it.
  * - **A structured receipt.** `outputSchema` makes the child return a report the
@@ -23,6 +26,7 @@
  */
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
+import type { SubagentActivationSpec } from '@deepseek-ai/dsh-subagent';
 import type { ToolRestriction } from '@deepseek-ai/dsh-tools';
 import type { ObjectJsonSchema } from './define.ts';
 import type { MemoryRuntime } from './runtime.ts';
@@ -36,19 +40,25 @@ export declare const MEMORY_TOOL_NAMES: readonly ["memory_add", "memory_update",
  * with one documented request shape, so it needs neither a hard dependency on the
  * subagent package nor the ability to configure anything else about the child.
  *
- * `start` is **optional** on purpose. DSH 0.2.2 removed `SubagentRuntime.start()`
- * in favour of `startActivation()`, and the activation path builds a fresh child
- * from an `agentPreset` only: the per-request `toolFilter`/`persona` narrowing this
- * plugin relies on no longer exists for a newly spawned child. A host that only
- * offers `startActivation()` therefore cannot run a narrowed child, and this
- * plugin must not silently degrade to one — the whole point of the child path is
- * that it can reach nothing but the memory tools. `canNarrowChildren()` is the
- * eligibility probe; hosts without `start` fall back to the direct model path
- * (a bare `llm.stream()` with no tools), which is safe by construction.
+ * DSH 0.3 removed the per-request `toolFilter`/`persona` narrowing from the
+ * subagent start path and now establishes local children through
+ * `startActivation()`. The plugin keeps the same "memory tools only" guarantee
+ * without relying on per-request narrowing: it reserves the child id before
+ * starting, watches the serial `agent/created` event for that exact child, and
+ * applies `tools.restrict({ allow: [memory_*] })` plus a child-scoped persona
+ * section to the child's own context before its first prompt assembly. If the
+ * child cannot be narrowed that way, its creation is rejected and the run fails
+ * closed. `start()` remains optional for hosts from the 0.2 line.
  */
 export interface SubagentConsolidator {
     /**
-     * Establish a published child on the named provider.
+     * DSH 0.3 activation entry point. Local providers (spawn/fork) support a
+     * caller-reserved child id, which is what lets the `agent/created` hook
+     * identify and narrow this exact child.
+     */
+    startActivation?(spec: SubagentActivationSpec): Promise<SubagentRunLike>;
+    /**
+     * Legacy DSH 0.2 entry point with per-request narrowing knobs.
      * @param name - the registered provider name.
      * @param request - label, prompt, parent, signal, and the optional narrowing knobs.
      * @returns the published run, whose result settles when the child finishes.
@@ -56,14 +66,47 @@ export interface SubagentConsolidator {
     start?(name: string, request: SubagentStartLike): Promise<SubagentRunLike>;
 }
 /**
- * Whether the host can actually start a narrowed child.
+ * Whether the host offers a subagent entry point this plugin can narrow.
  *
- * True only when the host still exposes the per-request `start()` entry point
- * that accepts `toolFilter`. On DSH 0.2.2+ (activation-only hosts) this is
- * false, and the plugin fails closed to the direct model path instead of
- * spawning a child it cannot narrow.
+ * `startActivation` is DSH 0.3's surface; the plugin narrows that child through
+ * the `agent/created` hook in `index.ts`. `start` is the legacy 0.2 surface
+ * whose request still accepted `toolFilter`/`persona`. Hosts with neither fall
+ * back to the direct model path (a bare `llm.stream()` with no tools), which is
+ * safe by construction.
  */
 export declare function canNarrowChildren(subagents: SubagentConsolidator | undefined): boolean;
+/** The child-id reservation the plugin's `agent/created` listener uses to find its own child. */
+export interface ChildReservation {
+    /** Reserved session id passed to `startActivation` as `childId`. */
+    readonly id: string;
+    /** Mark that the listener applied the tool restriction and persona to this child. */
+    markNarrowed(): void;
+    /** Whether narrowing was actually applied before the child was published. */
+    isNarrowed(): boolean;
+    /** Forget the reservation once the start attempt has settled. */
+    release(): void;
+}
+/** Creates per-run reservations shared between runChildConsolidation and the agent/created hook. */
+export interface ChildRegistry {
+    reserve(): ChildReservation;
+}
+/** The tool DSH 0.3 attaches to a child started with `outputSchema`. */
+export declare const STRUCTURED_OUTPUT_TOOL = "structured_output";
+/** Section name of the deployment persona prefix in DSH 0.3's system prompt. */
+export declare const PERSONA_PREFIX_SECTION = "deployment:persona-prefix";
+/**
+ * Narrow a freshly created consolidation child to the memory tools and the
+ * consolidator persona, using the child's own scoped context.
+ *
+ * Called from the serial `agent/created` listener before the child's first
+ * prompt assembly. Tools registered by the child itself (notably
+ * `structured_output`, attached by the subagent runtime for `outputSchema`) are
+ * own-scope registrations and remain visible; every inherited tool is dropped
+ * unless it is a memory tool. A throw rejects child creation and is the
+ * fail-closed path.
+ * @param agent - the newly created agent record from the `agent/created` payload.
+ */
+export declare function narrowConsolidatorChild(agent: unknown): void;
 /** The request fields this plugin sets. Mirrors `SubagentStartRequest`. */
 export interface SubagentStartLike {
     readonly label?: string;
@@ -138,6 +181,12 @@ export declare function runChildConsolidation(deps: {
      * the whole store; this mirrors the direct path's per-run action cap.
      */
     readonly maxMutations: number;
+    /**
+     * Reservations shared with the plugin's `agent/created` listener. When
+     * present, the DSH 0.3 child is started under a reserved child id and the
+     * run refuses to continue unless that exact child was narrowed.
+     */
+    readonly registry?: ChildRegistry;
 }): Promise<ChildConsolidationOutcome>;
 /** Which tiers participated, for diagnostics. */
 export declare function tiersUsed(runtime: MemoryRuntime): MemoryTier[];

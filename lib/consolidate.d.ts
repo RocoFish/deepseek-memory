@@ -24,7 +24,7 @@ import type { MemoryConfig } from './config.ts';
 import { evaluateGate } from './gate.ts';
 import type { MemoryRuntime } from './runtime.ts';
 import { type MemoryTier } from './store.ts';
-import { type SubagentConsolidator } from './subagent.ts';
+import { type ChildRegistry, type SubagentConsolidator } from './subagent.ts';
 /** Hard cap on proposals applied from one run, so one bad run cannot rewrite a whole store. */
 export declare const MAX_ACTIONS_PER_RUN = 8;
 /** Hard cap on the transcript characters handed to the consolidator. */
@@ -127,6 +127,11 @@ export interface ConsolidatorDeps {
         readonly parent: Agent;
         /** Wall-clock cap for one child run, so a stuck child cannot hold the slot. */
         readonly timeoutMs: number;
+        /**
+         * Child-id reservations shared with the plugin's `agent/created` listener,
+         * used by DSH 0.3's startActivation path to identify and narrow the child.
+         */
+        readonly registry?: ChildRegistry;
     };
 }
 /**

@@ -44,6 +44,7 @@ import type { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 // into a relative directory named like `\home\<user>\.dsh`. The win32-only
 // environment candidates (USERPROFILE, HOMEDRIVE/HOMEPATH) simply never match
 // on POSIX, which is the correct outcome there.
+import { randomUUID } from 'node:crypto'
 import { dirname, isAbsolute, join } from 'node:path'
 import { resolveConfig, type MemoryConfig } from './config.ts'
 import { consolidateTurn, type TurnCapture } from './consolidate.ts'
@@ -53,7 +54,7 @@ import { resolveEffective } from './scope.ts'
 import { maybeAutoSnapshot } from './snapshot.ts'
 import { MemoryRuntime } from './runtime.ts'
 import { MemoryError, type MemoryEntry, type MemoryTier } from './store.ts'
-import { canNarrowChildren, type SubagentConsolidator } from './subagent.ts'
+import { canNarrowChildren, narrowConsolidatorChild, type ChildRegistry, type SubagentConsolidator } from './subagent.ts'
 import { createMemoryTools } from './tools.ts'
 
 /** Environment variable naming the harness home that holds the user tier. */
@@ -238,6 +239,29 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
   const turns = new Map<string, TurnState>()
   let disposed = false
 
+  /**
+   * Consolidation children currently being started, keyed by the child id we
+   * reserved. DSH 0.3's subagent API no longer accepts per-request
+   * `toolFilter`/`persona`, so the plugin narrows its own child through the
+   * serial `agent/created` event: it identifies the child by this reserved id,
+   * then restricts its tools and shadows the deployment persona in the child's
+   * own scope before the child's first prompt assembly.
+   */
+  const pendingChildren = new Map<string, { narrowed: boolean }>()
+  const childRegistry: ChildRegistry = {
+    reserve() {
+      const id = randomUUID()
+      const record = { narrowed: false }
+      pendingChildren.set(id, record)
+      return {
+        id,
+        markNarrowed: () => { record.narrowed = true },
+        isNarrowed: () => record.narrowed,
+        release: () => { pendingChildren.delete(id) },
+      }
+    },
+  }
+
   const turnState = (sessionId: string): TurnState => {
     const existing = turns.get(sessionId)
     if (existing !== undefined) return existing
@@ -361,18 +385,37 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
   if (config.consolidation !== 'off' && subagents === undefined) {
     warn('subagents service is absent: consolidation falls back to a direct model request')
   }
-  // DSH 0.2.2 removed the per-request `start()` entry point; such hosts cannot
-  // narrow a fresh child, so the child path is ineligible and consolidation
-  // silently degrades to the direct model path. Say so once at load.
+  // A host that exposes neither `startActivation()` (DSH 0.3) nor the legacy
+  // `start()` cannot run a narrowed child; say so once at load and use the
+  // tool-less direct model path instead.
   if (config.consolidation !== 'off' && subagents !== undefined && !canNarrowChildren(subagents)) {
-    warn('this DSH build cannot narrow a fresh child agent (per-start toolFilter was removed in 0.2.2); consolidation uses the direct model path')
+    warn('this DSH build exposes no subagent start entry point this plugin can narrow; consolidation uses the direct model path')
   }
+
+  // Narrow the plugin's own consolidation child before publication completes.
+  // The event is serial and awaited by the agent factory, so a throw here
+  // rejects child creation (fail closed) rather than running un-narrowed.
+  register('agent-created listener', () => ctx.on('agent/created', (...args: unknown[]): undefined => {
+    if (disposed) return undefined
+    const [payload] = args as [{ agent?: { id?: unknown; ctx?: unknown } } | undefined]
+    const agent = payload?.agent
+    const id = typeof agent?.id === 'string' ? agent.id : undefined
+    if (agent === undefined || id === undefined) return undefined
+    const record = pendingChildren.get(id)
+    if (record === undefined) return undefined
+    narrowConsolidatorChild(agent)
+    record.narrowed = true
+    return undefined
+  }))
 
   // `agent/status` -> idle is an emit, so this listener is never awaited: the
   // turn is already closed and the next one is not waiting on memory work.
   register('status listener', () => ctx.on('agent/status', (...args: unknown[]) => {
     if (disposed) return
-    const [payload] = args as [{ agent?: { id?: unknown } } | undefined]
+    const [payload] = args as [{ agent?: { id?: unknown }; status?: unknown } | undefined]
+    // DSH 0.3 emits agent/status on both idle -> running and running -> idle.
+    // Consolidate only after the turn has closed; ignore running transitions.
+    if (payload?.status !== undefined && payload.status !== 'idle') return
     const agent = payload?.agent
     const sessionId = typeof agent?.id === 'string' ? agent.id : undefined
     if (sessionId === undefined) return
@@ -407,12 +450,13 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
       warn,
       // Present only when the deployment mounts a subagent provider; the
       // consolidator degrades to a direct model request without one.
-      ...(agent !== undefined && canNarrowChildren(subagents) ? {
+      ...(agent !== undefined && config.tools && canNarrowChildren(subagents) ? {
         child: {
           subagents,
           provider: config.consolidationSubagentProvider,
           parent: agent as Agent,
           timeoutMs: config.consolidationTimeoutMs,
+          registry: childRegistry,
         },
       } : {}),
     }, capture)
@@ -427,6 +471,7 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
   return () => {
     disposed = true
     turns.clear()
+    pendingChildren.clear()
   }
 }
 

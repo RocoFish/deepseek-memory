@@ -2,6 +2,44 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 1.1.0
+
+DSH 0.3.x compatibility. The plugin now targets the DSH 0.3 line
+(`@deepseek-ai/dsh-*@^0.3.0-rc.1`, `@deepseek-ai/cordis@~4.2.1`) and is built
+and type-checked against `0.3.0-rc.4`.
+
+**Changed**
+
+- Peer and dev dependency ranges moved to DSH 0.3.x / Cordis 4.2.x, and the
+  committed `lib/` output was rebuilt. The old `^0.2.0-rc.2` peer range made the
+  0.3 plugin manager reject the package at the install-time compatibility gate.
+- The default `consolidationSubagentProvider` is now `spawn` (the DSH 0.3
+  in-process spawn provider registers under that default name) in both the
+  plugin config and `cordis.patch.yml`.
+- Child consolidation now uses DSH 0.3's `startActivation()` with caller
+  delivery (`delivery: 'caller'`) and a plugin-reserved child id. Because 0.3
+  removed per-request `toolFilter`/`persona` from the start path, the plugin
+  registers a serial `agent/created` listener that recognises its own child by
+  that id and applies a child-scoped `tools.restrict({ allow: [memory_*] })`
+  plus a child-scoped deployment-persona section before the child's first
+  prompt assembly. A child that is not narrowed, or a provider that cannot be
+  started locally, fails closed. The legacy 0.2 `start()` path with per-request
+  narrowing remains supported when present.
+- The direct fallback reads the DSH 0.3 typed `StreamChunk` protocol
+  (`text-delta` / `block-end` / `finish`) as well as the legacy 0.2
+  `{delta:{content}}` shape, so a fallback JSON change set is no longer parsed
+  from an empty string on 0.3 hosts.
+- The `agent/status` listener ignores `running` transitions: DSH 0.3 emits the
+  event for both direction changes, and only `idle` closes a turn.
+
+**Tests**
+
+- Subagent and wiring tests drive the 0.3 `startActivation()` path, assert the
+  child-scoped narrowing calls made from `agent/created`, verify the
+  un-narrowed fail-closed path, cover the 0.3 stream chunk shape (including not
+  double-counting a `block-end` after deltas), and check that `running` does not
+  trigger consolidation.
+
 ## 1.0.5
 
 Fourth audit round: two medium findings and two edge cases from a full
