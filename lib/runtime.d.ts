@@ -76,22 +76,33 @@ export declare class MemoryRuntime {
     /**
      * Arm a cap on mutating memory-tool calls (add/update/delete).
      *
-     * Used only by the child consolidator: a run that can call all memory tools
+     * Used only by a child consolidator: a run that can call all memory tools
      * through an injected transcript needs the same "one run cannot rewrite the
      * store" bound the direct path gets from {@link MAX_ACTIONS_PER_RUN}, enforced
      * at the tool gate rather than by trusting the model to stop.
+     *
+     * `scopeId` is the reserved child agent id for DSH 0.3 children. Omitting it
+     * arms the unscoped legacy slot used by the 0.2 start path.
      */
-    armMutationBudget(cap: number): void;
-    /** Remove the cap. Called when the run that armed it settles, whatever happened. */
-    disarmMutationBudget(): void;
+    armMutationBudget(cap: number, scopeId?: string): void;
+    /** Remove one armed cap. Called when the run that armed it settles, whatever happened. */
+    disarmMutationBudget(scopeId?: string): void;
+    /**
+     * Whether a tool call belongs to an active consolidator run, for provenance:
+     * entries written through the child's memory tools are marked
+     * `origin: 'consolidator'`, matching the direct fallback's writes.
+     */
+    isConsolidatorCall(agentId?: string): boolean;
     /**
      * Gate one mutating memory-tool call.
      *
-     * A no-op when no budget is armed. When armed, each call consumes one slot
-     * and a call beyond the cap throws before the store is touched, so a spent
-     * budget can never leave an uncommitted mutation in the cache.
+     * A no-op when no budget applies to the calling agent. When one does, each
+     * call consumes one slot and a call beyond the cap throws before the store is
+     * touched, so a spent budget can never leave an uncommitted mutation in the
+     * cache. A call without an agent identity (direct tool invocation) falls back
+     * to a single active scoped budget, preserving fail-closed behaviour.
      */
-    gateMutation(): void;
+    gateMutation(agentId?: string): void;
     /**
      * Atomically commit one tier's current state, keeping the previous revision.
      *

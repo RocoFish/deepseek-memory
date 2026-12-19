@@ -290,16 +290,18 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
           // Resolve scope precedence before rendering: when the same (subject,
           // key) exists in several layers, the project value wins and the
           // shadowed copies are not injected as if they were separate facts.
-          // Imported cards never reach the prompt. The shadowed cards stay in
-          // the stores untouched — this filters the view, it does not arbitrate.
-          const shadowed = new Set(
+          // Only cards that resolution actually put in force are injected:
+          // imported, superseded, archived, and out-of-subject personal-topic
+          // cards are excluded by `resolveEffective` and must stay out of the
+          // prompt. The stored cards stay untouched — this filters the view.
+          const effective = new Set(
             resolveEffective(stores.flatMap(({ store }) => store.entries()))
-              .groups.flatMap(group => group.shadowed.map(entry => entry.id)),
+              .groups.map(group => group.effective.id),
           )
           const views: TierView[] = stores.map(({ tier, store }) => ({
             tier,
             label: TIER_LABELS[tier],
-            entries: store.entries().filter((entry: MemoryEntry) => !shadowed.has(entry.id)),
+            entries: store.entries().filter((entry: MemoryEntry) => effective.has(entry.id)),
           }))
           return renderMemory(views, config.injectChars).text
         } catch (error) {
@@ -636,10 +638,11 @@ function readSessionCwd(session: unknown): string | undefined {
 /**
  * The project directory the project tier lives under.
  *
- * Prefers nothing but the session's own record: {@link readSessionCwd} supplies it
- * once a session exists, and the getter reads it on demand. Only before the first
- * session event is `process.cwd()` consulted, and only because in a process that
- * boots per project it is momentarily the right answer.
+ * Uses a host-provided `cwd` service when one exists, otherwise waits for the
+ * session's own record: {@link readSessionCwd} supplies it once a session event
+ * arrives, and the getter reads it on demand. It deliberately never falls back
+ * to `process.cwd()`, which describes how the host was launched rather than
+ * which project is open.
  *
  * `undefined` disables the project tier entirely, on the same principle as the
  * user tier: a tier whose location cannot be established is a tier that stays off.
@@ -650,7 +653,7 @@ function readSessionCwd(session: unknown): string | undefined {
 function resolveCwd(safeGet: <T>(key: string) => T | undefined): string | undefined {
   const fromService = safeGet<string>('cwd')
   if (typeof fromService === 'string' && fromService.trim() !== '') return fromService
-  return typeof process === 'undefined' ? undefined : process.cwd()
+  return undefined
 }
 
 /**

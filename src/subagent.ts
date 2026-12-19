@@ -345,9 +345,10 @@ export async function runChildConsolidation(
      */
     readonly maxMutations: number
     /**
-     * Reservations shared with the plugin's `agent/created` listener. When
-     * present, the DSH 0.3 child is started under a reserved child id and the
-     * run refuses to continue unless that exact child was narrowed.
+     * Reservations shared with the plugin's `agent/created` listener. Required
+     * for the DSH 0.3 `startActivation` path: the child is started under a
+     * reserved child id and the run refuses to continue unless that exact child
+     * was narrowed.
      */
     readonly registry?: ChildRegistry
   },
@@ -364,41 +365,48 @@ export async function runChildConsolidation(
   if (typeof startActivation !== 'function' && typeof legacyStart !== 'function') {
     throw new Error('this DSH build exposes neither startActivation() nor start(); it cannot start a narrowed child')
   }
+  if (typeof startActivation === 'function' && input.registry === undefined) {
+    throw new Error('the DSH 0.3 child cannot be narrowed without a child-id registry; refusing to start an un-narrowed child')
+  }
+
   // Gate every mutating memory-tool call the child makes, so an injected turn
-  // cannot drive an unbounded rewrite of the store through the tool loop. Armed
-  // before the run exists and disarmed when it settles, whatever happened.
-  deps.runtime.armMutationBudget(input.maxMutations)
+  // cannot drive an unbounded rewrite of the store through the tool loop. The
+  // 0.3 path arms a budget scoped to the reserved child agent id; the legacy
+  // path uses the unscoped slot because it exposes no child id to the caller.
+  let budgetScope: string | undefined
+  let reservation: ChildReservation | undefined
+  if (typeof startActivation === 'function') {
+    // Reserve the child id before arming/starting: the agent/created hook uses
+    // this exact id to identify and narrow the child, and the budget is scoped
+    // to the same id so concurrent sessions cannot consume each other's cap.
+    reservation = input.registry!.reserve()
+    budgetScope = reservation.id
+    deps.runtime.armMutationBudget(input.maxMutations, budgetScope)
+  } else {
+    deps.runtime.armMutationBudget(input.maxMutations)
+  }
+
   let run: SubagentRunLike
   try {
     if (typeof startActivation === 'function') {
-      // DSH 0.3: reserve the child id so the agent/created hook can identify
-      // this exact child and narrow it before its first prompt assembly.
-      const reservation = input.registry?.reserve()
-      try {
-        const request: SubagentActivationSpec = {
-          provider: deps.provider,
-          label: 'memory consolidation',
-          ...(reservation === undefined ? {} : { childId: reservation.id as SubagentActivationSpec['childId'] }),
-          prompt: renderPrompt(input.transcript, renderStore(deps.runtime)),
-          parent: input.parent,
-          signal: input.signal,
-          // Caller delivery: the result returns to this plugin without a
-          // completion notice being injected into the user's conversation.
-          delivery: 'caller',
-          // The local schema is a structural mirror of the SDK's; its readonly
-          // enum array is identical at runtime but not assignable to the SDK's
-          // mutable array type.
-          outputSchema: CONSOLIDATION_OUTPUT_SCHEMA as unknown as SubagentActivationSpec['outputSchema'],
-        }
-        const started = await startActivation.call(deps.subagents, request)
-        if (reservation !== undefined && !reservation.isNarrowed()) {
-          try { await started.dispose() } catch { /* already releasing */ }
-          throw new Error('the consolidation child was published without the memory-only tool restriction; refusing to run an un-narrowed child')
-        }
-        run = started
-      } finally {
-        reservation?.release()
+      const request: SubagentActivationSpec = {
+        provider: deps.provider,
+        label: 'memory consolidation',
+        childId: reservation!.id as SubagentActivationSpec['childId'],
+        prompt: renderPrompt(input.transcript, renderStore(deps.runtime)),
+        parent: input.parent,
+        signal: input.signal,
+        // Caller delivery: the result returns to this plugin without a
+        // completion notice being injected into the user's conversation.
+        delivery: 'caller',
+        outputSchema: CONSOLIDATION_OUTPUT_SCHEMA,
       }
+      const started = await startActivation.call(deps.subagents, request)
+      if (!reservation!.isNarrowed()) {
+        try { await started.dispose() } catch { /* already releasing */ }
+        throw new Error('the consolidation child was published without the memory-only tool restriction; refusing to run an un-narrowed child')
+      }
+      run = started
     } else {
       // Legacy DSH 0.2 path: narrowing travels on the request itself.
       run = await legacyStart!.call(deps.subagents, deps.provider, {
@@ -413,8 +421,10 @@ export async function runChildConsolidation(
       })
     }
   } catch (error) {
-    deps.runtime.disarmMutationBudget()
+    deps.runtime.disarmMutationBudget(budgetScope)
     throw error
+  } finally {
+    reservation?.release()
   }
 
   try {
@@ -448,9 +458,10 @@ export async function runChildConsolidation(
       ...(result.diagnostic === undefined ? {} : { diagnostic: result.diagnostic }),
     }
   } finally {
-    // The run is over: the budget must not outlive it, or every later memory
-    // write in this process would be gated by a stale cap.
-    deps.runtime.disarmMutationBudget()
+    // The run is over: the budget must not outlive it, or later memory writes
+    // by this child id (or any other caller in the legacy slot) would be gated
+    // by a stale cap.
+    deps.runtime.disarmMutationBudget(budgetScope)
     // A run is one disposable delegation; always release it to reach quiescence.
     try {
       await run.dispose()

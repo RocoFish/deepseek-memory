@@ -140,8 +140,11 @@ export class MemoryError extends Error {
  */
 export function normalizeEntryText(value: string): string {
   return value
-    .replace(/<\/?system-reminder>/gi, ' ')
-    .replace(/<\/?untrusted-data>/gi, ' ')
+    // Strip the wrapper tags including attribute/whitespace variants, so a
+    // stored entry cannot forge a closing boundary with `</untrusted-data >`,
+    // an attribute, or a newline before the bracket.
+    .replace(/<\/?\s*system-reminder\b[^>]*>/gi, ' ')
+    .replace(/<\/?\s*untrusted-data\b[^>]*>/gi, ' ')
     .replace(/[ \t\u00a0]+/g, ' ')
     .replace(/\s*\n\s*/g, ' ')
     .replace(/\n{2,}/g, '\n')

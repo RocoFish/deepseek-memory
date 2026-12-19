@@ -248,6 +248,23 @@ test('a validated call reaches the body and an invalid one throws before it', as
   assert.equal(ran, 1)
 })
 
+test('a tool with no required parameters accepts an omitted argument object', async () => {
+  let received: unknown = 'not called'
+  const tool = localDefineTool({
+    name: 'probe',
+    description: 'probe',
+    parameters: { query: { type: 'string', description: 'Optional filter.' } },
+    output: { schema: { type: 'string' }, render: () => [] },
+    async execute(args) {
+      received = args
+      return String(args.query)
+    },
+  })
+  assert.equal(await tool.execute(undefined, {}), 'undefined')
+  assert.deepEqual(received, {}, 'the body receives a normalized empty object, not undefined')
+  assert.equal(await tool.execute({ query: 'x' }, {}), 'x')
+})
+
 test('a schema outside the supported subset is rejected instead of compiled loosely', () => {
   // A silently approximate schema reaches the model as a wrong tool contract,
   // so the compiler must refuse rather than guess.

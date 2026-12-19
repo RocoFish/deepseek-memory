@@ -87,6 +87,13 @@ const TIER_PARAMETER = {
   description: 'Which memory tier: project (this repository), user (standing personal facts), or auto (default: project when available).',
 }
 
+/** The agent id from a tool execution context, when the host supplies one. */
+function toolAgentId(exec: unknown): string | undefined {
+  if (exec === null || typeof exec !== 'object') return undefined
+  const agent = (exec as { agent?: { id?: unknown } }).agent
+  return typeof agent?.id === 'string' ? agent.id : undefined
+}
+
 /**
  * The shared `output` block for a tool that returns one text value.
  *
@@ -230,10 +237,26 @@ export interface MemoryDiagnostics {
  * from redirecting writes outside the intended location.
  */
 function resolveExportDest(dest: unknown, runtime: MemoryRuntime): string | undefined {
+  const exportRoot = resolve(join(snapshotBaseDir(runtime), 'exports'))
+  const rootStat = lstatSync(exportRoot, { throwIfNoEntry: false })
+  if (rootStat !== undefined && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
+    throw new MemoryError(
+      `the default export directory ${exportRoot} must be a real directory, not a symlink or file. Remove it or point it back inside the snapshots root.`,
+      'MEMORY_EXPORT_DEST',
+    )
+  }
   if (typeof dest !== 'string' || dest.trim() === '') return undefined
   const target = resolve(dest.trim())
-  const exportRoot = resolve(join(snapshotBaseDir(runtime), 'exports'))
-  if (target === exportRoot || target.startsWith(exportRoot + sep)) return target
+  if (target === exportRoot || target.startsWith(exportRoot + sep)) {
+    const stat = lstatSync(target, { throwIfNoEntry: false })
+    if (stat !== undefined && (stat.isSymbolicLink() || !stat.isDirectory())) {
+      throw new MemoryError(
+        `export dest ${target} must be a real directory, not a symlink or file. Omit "dest" to use the default export location.`,
+        'MEMORY_EXPORT_DEST',
+      )
+    }
+    return target
+  }
   const stat = lstatSync(target, { throwIfNoEntry: false })
   if (stat === undefined) {
     throw new MemoryError(
@@ -263,14 +286,16 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         subject: { type: 'string', description: 'What this memory is about, e.g. "deepseek-memory" or "math-modeling". Default: "preference" for user memory, "project" for project memory.' },
       },
       output: textOutput(),
-      async execute(args) {
-        runtime.gateMutation()
+      async execute(args, exec) {
+        const agentId = toolAgentId(exec)
+        runtime.gateMutation(agentId)
+        const origin = runtime.isConsolidatorCall(agentId) ? 'consolidator' : 'user'
         const tier = resolveTier(runtime, args.tier ?? 'auto')
         const store = runtime.store(tier)
         const result = store.add({
           text: args.text,
           tags: args.tags,
-          origin: 'user',
+          origin,
           now: Date.now(),
           ...(args.subject === undefined || args.subject.trim() === '' ? {} : { subject: args.subject.trim() }),
         })
@@ -293,15 +318,17 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         tier: TIER_PARAMETER,
       },
       output: textOutput(),
-      async execute(args) {
-        runtime.gateMutation()
+      async execute(args, exec) {
+        const agentId = toolAgentId(exec)
+        runtime.gateMutation(agentId)
+        const origin = runtime.isConsolidatorCall(agentId) ? 'consolidator' : 'user'
         const tier = resolveTier(runtime, args.tier ?? 'auto')
         const store = runtime.store(tier)
         const updated = store.update({
           id: args.id,
           text: args.text,
           tags: args.tags,
-          origin: 'user',
+          origin,
           now: Date.now(),
         })
         runtime.commit(tier, store)
@@ -317,8 +344,9 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         tier: TIER_PARAMETER,
       },
       output: textOutput(),
-      async execute(args) {
-        runtime.gateMutation()
+      async execute(args, exec) {
+        const agentId = toolAgentId(exec)
+        runtime.gateMutation(agentId)
         const tier = resolveTier(runtime, args.tier ?? 'auto')
         const store = runtime.store(tier)
         const removed = store.remove(args.id, Date.now())
@@ -503,13 +531,13 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
             )
           }
           const first = sources[0]!.entry
-          const store = runtime.store(targetTier)
           // Detect the self-referential merge before the pre-op snapshot is
           // taken: an invalid call must not consume one of the limited
           // pre-op snapshot slots. The card id derives from the text alone
           // (entryId), so the collision can be checked read-only, without
           // mutating the store first.
-          const collision = store.entries().find(entry => entry.id === entryId(mergedText))
+          const precheckStore = runtime.store(targetTier)
+          const collision = precheckStore.entries().find(entry => entry.id === entryId(mergedText))
           if (collision !== undefined) {
             // The merged text collides with a card that already exists — possibly
             // one of the merge sources themselves. Adopting it would supersede
@@ -522,6 +550,17 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
             )
           }
           snapshotId = snapshot()
+          // Taking the pre-op snapshot refreshes the runtime cache, so fetch
+          // the store after it: the object held before the snapshot is stale
+          // and commit() would refuse it with MEMORY_STORE_STALE.
+          const store = runtime.store(targetTier)
+          const collisionAfterSnapshot = store.entries().find(entry => entry.id === entryId(mergedText))
+          if (collisionAfterSnapshot !== undefined) {
+            throw new MemoryError(
+              `the merged text is already card ${collisionAfterSnapshot.id}, so merging would supersede a card with itself. Use adopt on ${collisionAfterSnapshot.id} instead, or merge into different wording.`,
+              'MEMORY_MERGE_SELF_REFERENCE',
+            )
+          }
           const { entry: merged } = store.add({
             text: args.text,
             tags: [...new Set(sources.flatMap(({ entry }) => entry.tags))],
@@ -573,9 +612,19 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         if (!TIER_SCOPES[targetTier].includes(target)) {
           throw new MemoryError(`scope "${target}" does not belong in the ${targetTier} tier.`, 'MEMORY_SCOPE_VIOLATION')
         }
+        if (tier !== targetTier) {
+          const duplicate = runtime.store(targetTier).entries().find(candidate => candidate.id === entry.id)
+          if (duplicate !== undefined) {
+            throw new MemoryError(
+              `the ${targetTier} tier already holds card ${duplicate.id}; remove or arbitrate that duplicate before moving ${entry.id} across tiers.`,
+              'MEMORY_ENTRY_DUPLICATE',
+            )
+          }
+        }
         snapshotId = snapshot()
         if (tier === targetTier) {
-          runtime.store(tier).adjudicate({
+          const store = runtime.store(tier)
+          store.adjudicate({
             id: entry.id,
             scope: target,
             status: 'active',
@@ -583,12 +632,51 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
             origin: 'user',
             now: Date.now(),
           })
-          runtime.commit(tier, runtime.store(tier))
+          runtime.commit(tier, store)
         } else {
-          runtime.store(tier).remove(entry.id, Date.now())
-          runtime.commit(tier, runtime.store(tier))
-          runtime.store(targetTier).upsertRestored({ ...entry, scope: target, status: 'active', confidence: 'user-confirmed', updatedAt: Date.now() })
-          runtime.commit(targetTier, runtime.store(targetTier))
+          const sourceStore = runtime.store(tier)
+          const sourceEntry = sourceStore.entries().find(candidate => candidate.id === entry.id)
+          if (sourceEntry === undefined || sourceEntry.scope !== 'imported') {
+            throw new MemoryError(`card ${entry.id} is no longer an imported card in the ${tier} tier; re-read memory_conflicts and retry.`, 'MEMORY_NOT_IMPORTED')
+          }
+          const targetStore = runtime.store(targetTier)
+          if (targetStore.entries().some(candidate => candidate.id === sourceEntry.id)) {
+            throw new MemoryError(
+              `the ${targetTier} tier already holds card ${sourceEntry.id}; remove or arbitrate that duplicate before moving ${sourceEntry.id} across tiers.`,
+              'MEMORY_ENTRY_DUPLICATE',
+            )
+          }
+          const moved = {
+            ...sourceEntry,
+            scope: target,
+            status: 'active' as const,
+            confidence: 'user-confirmed' as const,
+            updatedAt: Date.now(),
+          }
+          targetStore.upsertRestored(moved)
+          // Commit the destination first. If removing the source then fails,
+          // compensate by removing the destination copy: the card stays in its
+          // original imported tier instead of disappearing or being duplicated.
+          runtime.commit(targetTier, targetStore)
+          try {
+            sourceStore.remove(sourceEntry.id, Date.now())
+            runtime.commit(tier, sourceStore)
+          } catch (error) {
+            let compensated = false
+            try {
+              const rollbackStore = runtime.store(targetTier)
+              rollbackStore.remove(sourceEntry.id, Date.now())
+              runtime.commit(targetTier, rollbackStore)
+              compensated = true
+            } catch { /* report the duplicate below */ }
+            const detail = error instanceof Error ? error.message : String(error)
+            throw new MemoryError(
+              compensated
+                ? `could not remove ${sourceEntry.id} from the ${tier} tier after adding it to ${targetTier}: ${detail}. The move was rolled back; the card remains imported in the ${tier} tier.`
+                : `could not remove ${sourceEntry.id} from the ${tier} tier after adding it to ${targetTier}: ${detail}. The card may now exist in both tiers; reconcile with memory_conflicts.`,
+              'MEMORY_STORE_CONFLICT',
+            )
+          }
         }
         return `Confirmed ${entry.id} into scope ${target} (${targetTier} tier). Pre-operation snapshot: ${snapshotId}.`
       },

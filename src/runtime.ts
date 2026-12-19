@@ -133,11 +133,13 @@ export class MemoryRuntime {
   #cwdSeen: string | null | undefined
   readonly #now: () => number
   /**
-   * Per-run cap on mutating memory-tool calls, armed only while the child
-   * consolidator runs. Undefined means no cap: the main assistant's own
-   * memory-tool calls are never budgeted.
+   * Per-run caps on mutating memory-tool calls, armed only while a child
+   * consolidator runs. Scoped budgets are keyed by the reserved child agent id;
+   * the unscoped slot serves the legacy 0.2 start path, which does not expose a
+   * reserved child id to its caller. Calls from any other agent see no cap.
    */
-  #mutationBudget: number | undefined
+  #scopedMutationBudgets = new Map<string, number>()
+  #unscopedMutationBudget: number | undefined
 
   /**
    * @param config - validated plugin configuration.
@@ -307,36 +309,69 @@ export class MemoryRuntime {
   /**
    * Arm a cap on mutating memory-tool calls (add/update/delete).
    *
-   * Used only by the child consolidator: a run that can call all memory tools
+   * Used only by a child consolidator: a run that can call all memory tools
    * through an injected transcript needs the same "one run cannot rewrite the
    * store" bound the direct path gets from {@link MAX_ACTIONS_PER_RUN}, enforced
    * at the tool gate rather than by trusting the model to stop.
+   *
+   * `scopeId` is the reserved child agent id for DSH 0.3 children. Omitting it
+   * arms the unscoped legacy slot used by the 0.2 start path.
    */
-  armMutationBudget(cap: number): void {
-    this.#mutationBudget = Math.max(0, Math.floor(cap))
+  armMutationBudget(cap: number, scopeId?: string): void {
+    const bounded = Math.max(0, Math.floor(cap))
+    if (scopeId === undefined) this.#unscopedMutationBudget = bounded
+    else this.#scopedMutationBudgets.set(scopeId, bounded)
   }
 
-  /** Remove the cap. Called when the run that armed it settles, whatever happened. */
-  disarmMutationBudget(): void {
-    this.#mutationBudget = undefined
+  /** Remove one armed cap. Called when the run that armed it settles, whatever happened. */
+  disarmMutationBudget(scopeId?: string): void {
+    if (scopeId === undefined) this.#unscopedMutationBudget = undefined
+    else this.#scopedMutationBudgets.delete(scopeId)
+  }
+
+  /**
+   * Whether a tool call belongs to an active consolidator run, for provenance:
+   * entries written through the child's memory tools are marked
+   * `origin: 'consolidator'`, matching the direct fallback's writes.
+   */
+  isConsolidatorCall(agentId?: string): boolean {
+    if (agentId !== undefined) {
+      return this.#scopedMutationBudgets.has(agentId) || this.#unscopedMutationBudget !== undefined
+    }
+    return this.#unscopedMutationBudget !== undefined || this.#scopedMutationBudgets.size > 0
   }
 
   /**
    * Gate one mutating memory-tool call.
    *
-   * A no-op when no budget is armed. When armed, each call consumes one slot
-   * and a call beyond the cap throws before the store is touched, so a spent
-   * budget can never leave an uncommitted mutation in the cache.
+   * A no-op when no budget applies to the calling agent. When one does, each
+   * call consumes one slot and a call beyond the cap throws before the store is
+   * touched, so a spent budget can never leave an uncommitted mutation in the
+   * cache. A call without an agent identity (direct tool invocation) falls back
+   * to a single active scoped budget, preserving fail-closed behaviour.
    */
-  gateMutation(): void {
-    if (this.#mutationBudget === undefined) return
-    if (this.#mutationBudget <= 0) {
+  gateMutation(agentId?: string): void {
+    let remaining: number | undefined
+    let consume: ((next: number) => void) | undefined
+    if (agentId !== undefined && this.#scopedMutationBudgets.has(agentId)) {
+      remaining = this.#scopedMutationBudgets.get(agentId)
+      consume = (next) => { this.#scopedMutationBudgets.set(agentId, next) }
+    } else if (this.#unscopedMutationBudget !== undefined) {
+      remaining = this.#unscopedMutationBudget
+      consume = (next) => { this.#unscopedMutationBudget = next }
+    } else if (agentId === undefined && this.#scopedMutationBudgets.size === 1) {
+      const [scope, value] = this.#scopedMutationBudgets.entries().next().value!
+      remaining = value
+      consume = (next) => { this.#scopedMutationBudgets.set(scope, next) }
+    }
+    if (remaining === undefined || consume === undefined) return
+    if (remaining <= 0) {
       throw new MemoryError(
         'this memory run has already applied its maximum number of changes. Make no further memory changes and report what you changed.',
         'MEMORY_RUN_BUDGET_EXHAUSTED',
       )
     }
-    this.#mutationBudget -= 1
+    consume(remaining - 1)
   }
 
   /**

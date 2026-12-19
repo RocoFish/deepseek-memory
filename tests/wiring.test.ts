@@ -14,7 +14,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -52,14 +52,17 @@ function makeCtx(options: {
   omit?: ('subagents' | 'tools' | 'systemPrompt' | 'llm')[]
   /** Called when the plugin starts a child; return the run handle it should see. */
   onChild?: (request: SubagentActivationSpec) => SubagentRunLike
+  /** When true, startActivation rejects as if the configured provider is absent. */
+  failChildStart?: boolean
   /** Text chunks the fake LLM streams back on the fallback path. */
   llmReply?: string
   /**
    * Which stream chunk shape the fake LLM uses. `'v03'` (default) emits the
    * DSH 0.3 typed protocol (`text-delta` / `block-end` / `finish`); `'legacy'`
-   * emits the DSH 0.2 `{delta:{content}}` shape.
+   * emits the DSH 0.2 `{delta:{content}}` shape; `'mixed'` streams one block as
+   * deltas and emits a second block only as `block-end`.
    */
-  llmStyle?: 'v03' | 'legacy'
+  llmStyle?: 'v03' | 'legacy' | 'mixed'
   /**
    * Which subagent surface the fake host exposes. `'activation'` (default) is
    * the DSH 0.3 `startActivation()` entry point; `'none'` exposes a subagent
@@ -117,6 +120,7 @@ function makeCtx(options: {
         return {
           startActivation: async (request: SubagentActivationSpec): Promise<SubagentRunLike> => {
             childCalls.push(request)
+            if (options.failChildStart === true) throw new Error('subagent provider "spawn" is not registered')
             const childId = typeof request.childId === 'string' ? request.childId : 'child-auto'
             // The real DSH 0.3 agent factory emits the serial `agent/created`
             // event before startActivation resolves; emulate it with a child
@@ -164,6 +168,15 @@ function makeCtx(options: {
               return
             }
             const cut = Math.max(1, Math.floor(reply.length / 2))
+            if (options.llmStyle === 'mixed') {
+              // Block 0 is streamed as a delta and repeated at block-end; block 1
+              // arrives only as a complete block-end.
+              yield { type: 'text-delta', index: 0, text: reply.slice(0, cut) }
+              yield { type: 'block-end', index: 0, block: { type: 'text', text: reply.slice(0, cut) } }
+              yield { type: 'block-end', index: 1, block: { type: 'text', text: reply.slice(cut) } }
+              yield { type: 'finish', reason: 'stop' }
+              return
+            }
             yield { type: 'text-delta', index: 0, text: reply.slice(0, cut) }
             yield { type: 'text-delta', index: 0, text: reply.slice(cut) }
             // A complete block after the deltas must not be appended twice.
@@ -509,4 +522,92 @@ test('disposal stops the plugin from reacting to later events', async () => {
     await settle()
     assert.equal(handle.childCalls.length, 0, 'a disposed plugin must be inert')
   } finally { handle.cleanup() }
+})
+
+test('memory injection shows only cards that resolution put in force', async () => {
+  const handle = makeCtx()
+  const card = (id: string, text: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    scope: 'project',
+    subject: 'project',
+    key: id,
+    text,
+    status: 'active',
+    confidence: 'high',
+    source: 'user',
+    supersedes: [],
+    tags: [],
+    createdAt: 1,
+    updatedAt: 1,
+    origin: 'user',
+    ...extra,
+  })
+  mkdirSync(join(handle.root, 'project', '.dsh-memory'), { recursive: true })
+  mkdirSync(join(handle.root, 'home', 'memory'), { recursive: true })
+  writeFileSync(join(handle.root, 'project', '.dsh-memory', 'memory.json'), JSON.stringify({
+    format: 2,
+    tier: 'project',
+    revision: 1,
+    updatedAt: 1,
+    entries: [
+      card('active1', 'ACTIVE_VISIBLE'),
+      card('import1', 'IMPORTED_HIDDEN', { scope: 'imported' }),
+      card('archiv1', 'ARCHIVED_HIDDEN', { status: 'archived' }),
+      card('supers1', 'SUPERSEDED_HIDDEN', { status: 'superseded' }),
+    ],
+  }))
+  writeFileSync(join(handle.root, 'home', 'memory', 'memory.json'), JSON.stringify({
+    format: 2,
+    tier: 'user',
+    revision: 1,
+    updatedAt: 1,
+    entries: [
+      card('topic01', 'TOPIC_HIDDEN', { scope: 'personal-topic', subject: 'some-topic' }),
+    ],
+  }))
+  const started = await start(handle)
+  try {
+    const rendered = handle.renderSection()
+    assert.match(rendered, /ACTIVE_VISIBLE/)
+    assert.doesNotMatch(rendered, /IMPORTED_HIDDEN/, 'imported cards never affect answers')
+    assert.doesNotMatch(rendered, /ARCHIVED_HIDDEN/)
+    assert.doesNotMatch(rendered, /SUPERSEDED_HIDDEN/)
+    assert.doesNotMatch(rendered, /TOPIC_HIDDEN/, 'personal-topic cards are gated by subjects, which injection does not pass')
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('a child whose provider cannot start falls back to the direct model path', async () => {
+  const handle = makeCtx({
+    failChildStart: true,
+    llmReply: '{"actions":[{"op":"add","tier":"project","text":"the build uses tsc"}]}',
+  })
+  const started = await start(handle)
+  try {
+    handle.emitSession('session-1', routeEvent('deepseek-official', 'deepseek-flash'))
+    handle.emitSession('session-1', userEvent('记住我们的构建用 tsc', 1))
+    handle.emitSession('session-1', assistantEvent('好。', 2))
+    handle.emitStatus('session-1')
+    await settle()
+
+    assert.equal(handle.childCalls.length, 1, 'the child path was attempted first')
+    assert.ok(handle.warns.some(message => message.includes('child consolidation failed')))
+    assert.match(handle.renderSection(), /the build uses tsc/, 'the fallback still consolidated the turn')
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('the direct fallback keeps both delta-streamed and block-only text', async () => {
+  const handle = makeCtx({
+    omit: ['subagents'],
+    llmStyle: 'mixed',
+    llmReply: '{"actions":[{"op":"add","tier":"project","text":"the build uses tsc"}]}',
+  })
+  const started = await start(handle)
+  try {
+    handle.emitSession('session-1', routeEvent('deepseek-official', 'deepseek-flash'))
+    handle.emitSession('session-1', userEvent('记住我们的构建用 tsc', 1))
+    handle.emitSession('session-1', assistantEvent('好。', 2))
+    handle.emitStatus('session-1')
+    await settle()
+    assert.match(handle.renderSection(), /the build uses tsc/)
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
 })

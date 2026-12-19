@@ -12,7 +12,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildArbitrationView } from '../src/arbitrate.ts'
@@ -453,4 +453,158 @@ test('memory_export writes a verifiable markdown package through the tool', asyn
     assert.match(index, /includes_personal_global: true/)
     rmSync(dest, { recursive: true, force: true })
   } finally { box.cleanup() }
+})
+
+test('memory_arbitrate merge creates the merged card and supersedes its sources', async () => {
+  const box = sandbox()
+  try {
+    const store = box.runtime.store('project')
+    const first = store.add({ text: 'repo tests with node:test', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
+    const second = store.add({ text: 'repo tests with vitest', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
+    box.runtime.commit('project')
+
+    const result = String(await tool(box.runtime, 'memory_arbitrate').execute({
+      action: 'merge',
+      ids: [first.entry.id, second.entry.id],
+      text: 'repo tests with node:test only',
+    }, undefined))
+    assert.match(result, /Merged 2 cards into/)
+
+    const after = new MemoryRuntime(config, box.home, box.cwd, () => 2000)
+    const entries = after.store('project').entries()
+    const merged = entries.find(entry => entry.text === 'repo tests with node:test only')!
+    assert.ok(merged, 'the merged card is committed')
+    assert.equal(merged.status, 'active')
+    assert.equal(merged.confidence, 'user-confirmed')
+    assert.deepEqual([...merged.supersedes].sort(), [first.entry.id, second.entry.id].sort())
+    const byId = new Map(entries.map(entry => [entry.id, entry]))
+    assert.equal(byId.get(first.entry.id)!.status, 'superseded')
+    assert.equal(byId.get(second.entry.id)!.status, 'superseded')
+    assert.ok(listSnapshots(after).some(meta => meta.kind === 'pre-op'))
+  } finally { box.cleanup() }
+})
+
+test('a restore rejected mid-way rolls the cache back and leaves disk untouched', () => {
+  const box = sandbox()
+  try {
+    const store = box.runtime.store('project')
+    const base = store.add({ text: 'base fact', origin: 'user', now: 1 })
+    box.runtime.commit('project')
+    const snapshot = loadSnapshot(box.runtime, createSnapshot(box.runtime, 'manual', 'test', 2000).id)
+    const after = box.runtime.store('project')
+    const post = after.add({ text: 'post-snapshot fact', origin: 'user', now: 3000 })
+    box.runtime.commit('project')
+
+    // Pre-validation accepts the first removal; applying the duplicate second
+    // removal throws after the cache was already mutated. The tier must be
+    // discarded so the cache matches disk again.
+    assert.throws(
+      () => applyRestore(box.runtime, snapshot, [
+        { tier: 'project', id: post.entry.id, direction: 'remove' },
+        { tier: 'project', id: post.entry.id, direction: 'remove' },
+      ], 4000),
+      /there is no memory entry with id/,
+    )
+    assert.deepEqual(box.runtime.store('project').entries().map(entry => entry.text).sort(),
+      ['base fact', 'post-snapshot fact'], 'the in-memory cache was rolled back to disk')
+    const reopened = new MemoryRuntime(config, box.home, box.cwd, () => 4000)
+    assert.deepEqual(reopened.store('project').entries().map(entry => entry.text).sort(),
+      ['base fact', 'post-snapshot fact'], 'an aborted restore persisted nothing')
+
+    // A bad selection is rejected before any earlier valid selection runs.
+    const storeFile = join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE)
+    const before = readFileSync(storeFile, 'utf8')
+    assert.throws(
+      () => applyRestore(box.runtime, snapshot, [
+        { tier: 'project', id: base.entry.id, direction: 'add' },
+        { tier: 'project', id: 'missing-id', direction: 'modify' },
+      ], 5000),
+      /holds no missing-id/,
+    )
+    assert.equal(readFileSync(storeFile, 'utf8'), before)
+  } finally { box.cleanup() }
+})
+
+test('memory_arbitrate confirm-import moves an imported card across tiers', async () => {
+  const box = sandbox()
+  try {
+    box.runtime.store('user').upsertRestored({
+      id: 'i1a2b3c4',
+      scope: 'imported',
+      subject: 'preference',
+      key: 'editor',
+      text: 'prefers VS Code',
+      status: 'active',
+      confidence: 'medium',
+      source: 'user',
+      supersedes: [],
+      tags: [],
+      createdAt: 1,
+      updatedAt: 1,
+      origin: 'user',
+    })
+    box.runtime.commit('user')
+
+    const result = String(await tool(box.runtime, 'memory_arbitrate').execute({
+      action: 'confirm-import',
+      ids: ['i1a2b3c4'],
+      scope: 'project',
+    }, undefined))
+    assert.match(result, /Confirmed/)
+
+    const after = new MemoryRuntime(config, box.home, box.cwd, () => 2000)
+    assert.equal(after.store('user').entries().some(entry => entry.id === 'i1a2b3c4'), false, 'the source copy is removed')
+    const moved = after.store('project').entries().find(entry => entry.id === 'i1a2b3c4')!
+    assert.ok(moved, 'the destination copy is committed')
+    assert.equal(moved.scope, 'project')
+    assert.equal(moved.status, 'active')
+    assert.equal(moved.confidence, 'user-confirmed')
+  } finally { box.cleanup() }
+})
+
+test('no-argument memory tools accept an omitted argument object', async () => {
+  const box = sandbox()
+  try {
+    box.runtime.store('project').add({ text: 'uses node:test', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
+    box.runtime.commit('project')
+    const conflicts = String(await tool(box.runtime, 'memory_conflicts').execute(undefined, undefined))
+    assert.match(conflicts, /deepseek-memory \/ test-runner/)
+    const list = String(await tool(box.runtime, 'memory_list').execute(undefined, undefined))
+    assert.match(list, /uses node:test/)
+  } finally { box.cleanup() }
+})
+
+test('a symlinked snapshots directory cannot redirect snapshot writes outside the tier', () => {
+  const box = sandbox()
+  const outside = mkdtempSync(join(tmpdir(), 'memory-snap-outside-'))
+  try {
+    box.runtime.store('user').add({ text: 'a personal fact', origin: 'user', now: 1 })
+    box.runtime.commit('user')
+    symlinkSync(outside, join(box.home, USER_MEMORY_DIR, SNAPSHOT_DIR), process.platform === 'win32' ? 'junction' : 'dir')
+    assert.throws(() => createSnapshot(box.runtime, 'manual', 'test'), /snapshots directory/)
+    assert.deepEqual(readdirSync(outside), [], 'nothing may be written through the symlink')
+  } finally {
+    rmSync(outside, { recursive: true, force: true })
+    box.cleanup()
+  }
+})
+
+test('a symlinked default export directory cannot redirect writes outside the tier', async () => {
+  const box = sandbox()
+  const outside = mkdtempSync(join(tmpdir(), 'memory-export-outside-'))
+  try {
+    box.runtime.store('project').add({ text: 'the build uses tsc', origin: 'user', now: 1 })
+    box.runtime.commit('project')
+    const memoryDir = join(box.home, USER_MEMORY_DIR)
+    mkdirSync(memoryDir, { recursive: true })
+    symlinkSync(outside, join(memoryDir, 'exports'), process.platform === 'win32' ? 'junction' : 'dir')
+    await assert.rejects(
+      () => tool(box.runtime, 'memory_export').execute({ format: 'markdown' }, undefined),
+      /default export directory/,
+    )
+    assert.deepEqual(readdirSync(outside), [], 'nothing may be written through the symlink')
+  } finally {
+    rmSync(outside, { recursive: true, force: true })
+    box.cleanup()
+  }
 })

@@ -152,31 +152,59 @@ export function applyRestore(
   // the on-disk truth the diff was computed against.
   const backup = createSnapshot(runtime, 'pre-restore', `restore:${snapshot.id}`, now)
   runtime.refresh()
+
+  // Validate every selection before mutating any store, so a bad token cannot
+  // leave earlier selections half-applied.
+  const snapshotEntriesByTier = new Map<MemoryTier, Map<string, MemoryEntry>>()
+  for (const tier of byTier.keys()) {
+    snapshotEntriesByTier.set(tier, new Map((snapshot.tiers[tier]?.entries ?? []).map(entry => [entry.id, entry])))
+  }
+  for (const selection of selections) {
+    if (selection.direction === 'remove') {
+      const store = runtime.store(selection.tier)
+      if (!store.entries().some(entry => entry.id === selection.id)) {
+        throw new MemoryError(
+          `there is no memory entry with id ${selection.id}. Call memory_list to see the current ids.`,
+          'MEMORY_ENTRY_NOT_FOUND',
+        )
+      }
+      continue
+    }
+    const entry = snapshotEntriesByTier.get(selection.tier)?.get(selection.id)
+    if (entry === undefined) {
+      throw new MemoryError(
+        `snapshot ${snapshot.id} holds no ${selection.id} in the ${selection.tier} tier; refusing to restore an entry it never captured.`,
+        'MEMORY_RESTORE_NOT_IN_SNAPSHOT',
+      )
+    }
+  }
+
   const touched: { tier: MemoryTier; added: number; removed: number; modified: number }[] = []
   for (const [tier, tierSelections] of byTier) {
     const store = runtime.store(tier)
-    const snapshotEntries = new Map((snapshot.tiers[tier]?.entries ?? []).map(entry => [entry.id, entry]))
+    const snapshotEntries = snapshotEntriesByTier.get(tier)!
     let added = 0
     let removed = 0
     let modified = 0
-    for (const selection of tierSelections) {
-      if (selection.direction === 'remove') {
-        store.remove(selection.id, now)
-        removed += 1
-        continue
+    try {
+      for (const selection of tierSelections) {
+        if (selection.direction === 'remove') {
+          store.remove(selection.id, now)
+          removed += 1
+          continue
+        }
+        const entry = snapshotEntries.get(selection.id)!
+        store.upsertRestored(entry)
+        if (selection.direction === 'add') added += 1
+        else modified += 1
       }
-      const entry = snapshotEntries.get(selection.id)
-      if (entry === undefined) {
-        throw new MemoryError(
-          `snapshot ${snapshot.id} holds no ${selection.id} in the ${tier} tier; refusing to restore an entry it never captured.`,
-          'MEMORY_RESTORE_NOT_IN_SNAPSHOT',
-        )
-      }
-      store.upsertRestored(entry)
-      if (selection.direction === 'add') added += 1
-      else modified += 1
+      runtime.commit(tier, store)
+    } catch (error) {
+      // Roll the tier's cache back to disk: an aborted restore must not leave
+      // uncommitted mutations visible to injection or the next write.
+      runtime.discard(tier)
+      throw error
     }
-    runtime.commit(tier, store)
     touched.push({ tier, added, removed, modified })
   }
   return { preRestoreId: backup.id, touched }
