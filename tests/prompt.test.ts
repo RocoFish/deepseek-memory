@@ -134,3 +134,12 @@ test('renderMemory sanitizes forged wrapper tags at the render boundary', () => 
   assert.doesNotMatch(rendered.text, /<\/untrusted-data><system-reminder>/)
   assert.match(rendered.text, /safe\s+evil/)
 })
+
+test('duplicate entry ids in one tier are injected once and stay within budget', () => {
+  const first = entry('dup', 'short fact one')
+  const second = entry('dup', 'a much longer duplicate fact that must not consume extra budget '.repeat(4))
+  const budget = 1200
+  const rendered = renderMemory([{ tier: 'user', label: 'User', entries: [first, second] }], budget)
+  assert.equal(rendered.injected.length, 1)
+  assert.ok([...rendered.text].length <= budget)
+})

@@ -2,6 +2,31 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 1.2.2
+
+Small follow-up fixes to version 1.2.1's export verification and prompt accounting.
+
+**Fixed**
+
+- `verifyExport(dir)` without an explicit root now runs the same parent-path
+  symlink check as `writeBundle()`; a symlinked parent component fails
+  verification instead of being followed.
+- Export directory traversal now rejects non-regular, non-directory entries
+  (FIFOs, Unix sockets, device nodes) as `unsafe:<name>` rather than counting
+  them as ordinary unsigned files.
+- Manifest `sha256` comparison is case-insensitive for hex (matching the
+  accepted uppercase/lowercase manifest syntax) instead of reporting an
+  uppercase hash as mismatched.
+- `renderMemory()` stores per-entry selection costs keyed by entry object
+  identity, matching its sanitized-text map, so duplicate ids cannot overwrite
+  another candidate's cost accounting.
+
+**Tests**
+
+- Added POSIX regression cases for symlinked verify parents and Unix-socket
+  bundle entries (skipped on Windows), uppercase hash verification, and
+  duplicate-id prompt budgeting.
+
 ## 1.2.1
 
 Follow-up fixes from the second audit pass (snapshot/export/scope/type details).

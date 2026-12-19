@@ -15,6 +15,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createServer } from 'node:net'
 import { buildArbitrationView } from '../src/arbitrate.ts'
 import { assembleBundle, buildZip, redactSecrets, verifyExport, writeBundle } from '../src/export.ts'
 import { applyRestore, diffRestore } from '../src/restore.ts'
@@ -883,6 +884,12 @@ test('verifyExport rejects a symlinked destination, byte mismatches, corrupt man
     const manifestPath = join(dest, 'MANIFEST.json')
     const originalManifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
 
+    // Uppercase SHA-256 hex is accepted case-insensitively.
+    const upperHash = structuredClone(originalManifest)
+    upperHash.files[0].sha256 = upperHash.files[0].sha256.toUpperCase()
+    writeFileSync(manifestPath, JSON.stringify(upperHash))
+    assert.equal(verifyExport(dest, base).ok, true)
+
     // Byte count mismatch is a verification failure even when the hash matches.
     const badBytes = structuredClone(originalManifest)
     badBytes.files[0].bytes += 1
@@ -915,6 +922,67 @@ test('verifyExport rejects a symlinked destination, byte mismatches, corrupt man
       const linkResult = verifyExport(linkDir)
       assert.equal(linkResult.ok, false)
       assert.ok(linkResult.missing.includes('destination is not a real directory'))
+    }
+  } finally {
+    rmSync(outside, { recursive: true, force: true })
+    box.cleanup()
+  }
+})
+
+test('verifyExport without root rejects a symlinked parent component', { skip: process.platform === 'win32' }, async () => {
+  const box = sandbox()
+  const outside = mkdtempSync(join(tmpdir(), 'memory-verify-parent-link-'))
+  try {
+    box.runtime.store('project').add({ text: 'the build uses tsc', origin: 'user', now: 1 })
+    await box.runtime.commit('project')
+    const entries = box.runtime.store('project').entries()
+    const bundle = assembleBundle({
+      createdAt: 3000,
+      selection: { entries, exclusions: [], includesPersonalGlobal: false },
+      view: buildArbitrationView([{ tier: 'project', entry: entries[0]! }]),
+      scopes: ['project'],
+    })
+    const realParent = join(outside, 'real-parent')
+    const dest = join(realParent, 'child-export')
+    writeBundle(dest, bundle, false)
+    const linkParent = join(outside, 'link-parent')
+    symlinkSync(realParent, linkParent)
+    const result = verifyExport(join(linkParent, 'child-export'))
+    assert.equal(result.ok, false)
+    assert.ok(result.missing.includes('destination path contains a symbolic link or is not a real directory'))
+  } finally {
+    rmSync(outside, { recursive: true, force: true })
+    box.cleanup()
+  }
+})
+
+test('verifyExport flags special files such as Unix sockets as unsafe', { skip: process.platform === 'win32' }, async () => {
+  const box = sandbox()
+  const outside = mkdtempSync(join(tmpdir(), 'memory-verify-socket-'))
+  try {
+    box.runtime.store('project').add({ text: 'the build uses tsc', origin: 'user', now: 1 })
+    await box.runtime.commit('project')
+    const entries = box.runtime.store('project').entries()
+    const bundle = assembleBundle({
+      createdAt: 3000,
+      selection: { entries, exclusions: [], includesPersonalGlobal: false },
+      view: buildArbitrationView([{ tier: 'project', entry: entries[0]! }]),
+      scopes: ['project'],
+    })
+    const dest = join(realpathSync(outside), 'bundle')
+    writeBundle(dest, bundle, false)
+    const socketPath = join(dest, 'special.sock')
+    const server = createServer()
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(socketPath, () => resolve())
+    })
+    try {
+      const result = verifyExport(dest)
+      assert.equal(result.ok, false)
+      assert.ok(result.missing.includes('unsafe:special.sock'))
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   } finally {
     rmSync(outside, { recursive: true, force: true })
