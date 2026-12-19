@@ -12,7 +12,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildArbitrationView } from '../src/arbitrate.ts'
@@ -94,6 +94,9 @@ test('pre-op snapshots are pruned to the newest twenty', async () => {
     }
     const preOps = listSnapshots(box.runtime).filter(meta => meta.kind === 'pre-op')
     assert.equal(preOps.length, 20)
+    const times = preOps.map(meta => meta.createdAt).sort((left, right) => left - right)
+    assert.equal(times[0], 15_000, 'the five oldest snapshots are the ones pruned')
+    assert.equal(times[times.length - 1], 34_000, 'the newest snapshot survives')
   } finally { box.cleanup() }
 })
 
@@ -123,7 +126,7 @@ test('auto snapshots: one daily and one weekly today, nothing the same day, a ne
 test('a markdown bundle verifies, and a deleted card file is a located failure', async () => {
   const box = sandbox()
   try {
-    const dest = mkdtempSync(join(tmpdir(), 'memory-export-'))
+    const dest = realpathSync(mkdtempSync(join(tmpdir(), 'memory-export-')))
     const cardA = box.runtime.store('project').add({ text: 'the build uses tsc', origin: 'user', now: 1 })
     const cardB = box.runtime.store('project').add({ text: 'tests use node:test', origin: 'user', now: 2 })
     const tiered = [
@@ -747,4 +750,174 @@ test('verifyExport rejects manifest paths that traverse outside the export direc
     assert.equal(result.ok, false)
     assert.ok(result.missing.some(item => item.includes('unsafe:../outside.txt')), 'traversal paths are rejected as unsafe')
   } finally { box.cleanup() }
+})
+
+test('snapshot retention keeps the newest snapshots and prunes the oldest', async () => {
+  const box = sandbox()
+  try {
+    box.runtime.store('project').add({ text: 'a fact', origin: 'user', now: 1 })
+    await box.runtime.commit('project')
+    for (let index = 0; index < 25; index += 1) {
+      createSnapshot(box.runtime, 'pre-op', `op-${index}`, 10_000 + index * 1000)
+    }
+    const times = listSnapshots(box.runtime)
+      .filter(meta => meta.kind === 'pre-op')
+      .map(meta => meta.createdAt)
+      .sort((left, right) => left - right)
+    assert.equal(times.length, 20)
+    assert.equal(times[0], 15_000)
+    assert.equal(times[19], 34_000)
+  } finally { box.cleanup() }
+})
+
+test('a dangling snapshots symlink is refused instead of skipped by existsSync', { skip: process.platform === 'win32' }, async () => {
+  const box = sandbox()
+  const outside = mkdtempSync(join(tmpdir(), 'memory-snap-dangling-'))
+  try {
+    box.runtime.store('user').add({ text: 'a personal fact', origin: 'user', now: 1 })
+    await box.runtime.commit('user')
+    const memoryDir = join(box.home, USER_MEMORY_DIR)
+    mkdirSync(memoryDir, { recursive: true })
+    symlinkSync(join(outside, 'missing-target'), join(memoryDir, SNAPSHOT_DIR))
+    assert.throws(() => createSnapshot(box.runtime, 'manual', 'test'), /snapshots directory/)
+    assert.deepEqual(readdirSync(outside), [])
+  } finally {
+    rmSync(outside, { recursive: true, force: true })
+    box.cleanup()
+  }
+})
+
+test('loadSnapshot wraps malformed JSON and rejects symlinked snapshot files', { skip: process.platform === 'win32' }, async () => {
+  const box = sandbox()
+  const outside = mkdtempSync(join(tmpdir(), 'memory-snap-file-'))
+  try {
+    box.runtime.store('project').add({ text: 'a fact', origin: 'user', now: 1 })
+    await box.runtime.commit('project')
+    const meta = createSnapshot(box.runtime, 'manual', 'test', 2000)
+    writeFileSync(meta.file, '{ not json')
+    assert.throws(
+      () => loadSnapshot(box.runtime, meta.id),
+      (error: unknown) => error instanceof Error && 'code' in error && (error as { code: string }).code === 'MEMORY_SNAPSHOT_MALFORMED',
+    )
+    assert.equal(listSnapshots(box.runtime).some(item => item.id === meta.id), false, 'a malformed snapshot is skipped by list')
+
+    const valid = createSnapshot(box.runtime, 'manual', 'test', 3000)
+    const outsideFile = join(outside, `${valid.id}.json`)
+    writeFileSync(outsideFile, readFileSync(valid.file))
+    rmSync(valid.file)
+    symlinkSync(outsideFile, valid.file)
+    assert.throws(() => loadSnapshot(box.runtime, valid.id), /symlink|not a regular file/)
+    assert.equal(listSnapshots(box.runtime).some(item => item.id === valid.id), false, 'a symlinked snapshot is skipped by list')
+  } finally {
+    rmSync(outside, { recursive: true, force: true })
+    box.cleanup()
+  }
+})
+
+test('loadSnapshot validates snapshot metadata fields', async () => {
+  const box = sandbox()
+  try {
+    box.runtime.store('project').add({ text: 'a fact', origin: 'user', now: 1 })
+    await box.runtime.commit('project')
+    const meta = createSnapshot(box.runtime, 'manual', 'test', 2000)
+    const base = JSON.parse(readFileSync(meta.file, 'utf8'))
+    const cases: Record<string, unknown>[] = [
+      { ...base, kind: 'unknown-kind' },
+      { ...base, trigger: 123 },
+      { ...base, createdAt: Number.POSITIVE_INFINITY },
+      { ...base, tiers: [] },
+      { ...base, tiers: { project: [] } },
+    ]
+    for (const payload of cases) {
+      writeFileSync(meta.file, JSON.stringify(payload))
+      assert.throws(
+        () => loadSnapshot(box.runtime, meta.id),
+        (error: unknown) => error instanceof Error && 'code' in error && (error as { code: string }).code === 'MEMORY_SNAPSHOT_MALFORMED',
+      )
+    }
+  } finally { box.cleanup() }
+})
+
+test('writeBundle without an explicit root rejects symlinked parent components', { skip: process.platform === 'win32' }, async () => {
+  const box = sandbox()
+  const outside = mkdtempSync(join(tmpdir(), 'memory-export-link-parent-'))
+  try {
+    box.runtime.store('project').add({ text: 'the build uses tsc', origin: 'user', now: 1 })
+    await box.runtime.commit('project')
+    const realParent = join(outside, 'real')
+    mkdirSync(realParent)
+    const linkParent = join(outside, 'link')
+    symlinkSync(realParent, linkParent)
+    const bundle = assembleBundle({
+      createdAt: 3000,
+      selection: { entries: box.runtime.store('project').entries(), exclusions: [], includesPersonalGlobal: false },
+      view: buildArbitrationView([{ tier: 'project', entry: box.runtime.store('project').entries()[0]! }]),
+      scopes: ['project'],
+    })
+    assert.throws(() => writeBundle(join(linkParent, 'child'), bundle, false), /symbolic link/)
+    assert.deepEqual(readdirSync(realParent), [])
+  } finally {
+    rmSync(outside, { recursive: true, force: true })
+    box.cleanup()
+  }
+})
+
+test('verifyExport rejects a symlinked destination, byte mismatches, corrupt manifest rows, and truncated scans', async () => {
+  const box = sandbox()
+  const outside = mkdtempSync(join(tmpdir(), 'memory-verify-link-'))
+  try {
+    box.runtime.store('project').add({ text: 'the build uses tsc', origin: 'user', now: 1 })
+    await box.runtime.commit('project')
+    const base = join(box.home, USER_MEMORY_DIR, 'exports')
+    const dest = join(base, 'bundle')
+    const entries = box.runtime.store('project').entries()
+    const bundle = assembleBundle({
+      createdAt: 3000,
+      selection: { entries, exclusions: [], includesPersonalGlobal: false },
+      view: buildArbitrationView([{ tier: 'project', entry: entries[0]! }]),
+      scopes: ['project'],
+    })
+    writeBundle(dest, bundle, false, Date.now(), { root: base })
+    assert.equal(verifyExport(dest, base).ok, true)
+
+    const manifestPath = join(dest, 'MANIFEST.json')
+    const originalManifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+
+    // Byte count mismatch is a verification failure even when the hash matches.
+    const badBytes = structuredClone(originalManifest)
+    badBytes.files[0].bytes += 1
+    writeFileSync(manifestPath, JSON.stringify(badBytes))
+    const bytesResult = verifyExport(dest, base)
+    assert.equal(bytesResult.ok, false)
+    assert.ok(bytesResult.mismatched.includes(badBytes.files[0].path))
+
+    // A corrupt row is reported, not silently filtered out.
+    const badRow = structuredClone(originalManifest)
+    badRow.files.push(null)
+    writeFileSync(manifestPath, JSON.stringify(badRow))
+    const rowResult = verifyExport(dest, base)
+    assert.equal(rowResult.ok, false)
+    assert.ok(rowResult.missing.some(item => item.startsWith('manifest:invalid-row:')))
+
+    // Restore a valid manifest, then exceed the depth bound with empty directories.
+    writeFileSync(manifestPath, JSON.stringify(originalManifest))
+    let deep = dest
+    for (let i = 0; i < 18; i += 1) deep = join(deep, `d${i}`)
+    mkdirSync(deep, { recursive: true })
+    const deepResult = verifyExport(dest, base)
+    assert.equal(deepResult.truncated, true)
+    assert.equal(deepResult.ok, false)
+    assert.ok(deepResult.missing.includes('scan:truncated'))
+
+    if (process.platform !== 'win32') {
+      const linkDir = join(base, 'link-to-bundle')
+      symlinkSync(dest, linkDir)
+      const linkResult = verifyExport(linkDir)
+      assert.equal(linkResult.ok, false)
+      assert.ok(linkResult.missing.includes('destination is not a real directory'))
+    }
+  } finally {
+    rmSync(outside, { recursive: true, force: true })
+    box.cleanup()
+  }
 })

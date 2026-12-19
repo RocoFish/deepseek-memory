@@ -129,4 +129,5 @@ export declare function verifyExport(dir: string, root?: string): {
     ok: boolean;
     missing: string[];
     mismatched: string[];
+    truncated: boolean;
 };

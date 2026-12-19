@@ -541,9 +541,17 @@ export async function consolidateTurn(
   const reason = describeDecision(decision)
 
   if (deps.child !== undefined && deps.child.subagents !== undefined) {
-    return await consolidateChild(deps, capture, reason, decision)
+    return await consolidateChild(deps, capture, reason, decision, signal)
   }
   return await consolidateDirect(deps, capture, reason, decision, signal)
+}
+
+/** Merge per-turn and plugin-lifetime cancellation into one signal. */
+function mergeSignals(signals: readonly (AbortSignal | undefined)[]): AbortSignal {
+  const active = signals.filter((signal): signal is AbortSignal => signal !== undefined)
+  if (active.length === 0) return new AbortController().signal
+  if (active.length === 1) return active[0]!
+  return AbortSignal.any(active)
 }
 
 /**
@@ -559,15 +567,16 @@ async function consolidateChild(
   capture: TurnCapture,
   reason: string,
   decision: GateDecision,
+  turnSignal?: AbortSignal,
 ): Promise<ConsolidationOutcome> {
   const child = deps.child
   if (child === undefined || child.subagents === undefined) {
-    return consolidateDirect(deps, capture, reason, decision)
+    return consolidateDirect(deps, capture, reason, decision, turnSignal)
   }
 
-  // The plugin-lifetime signal cancels before publication and also aborts the
-  // result wait; the timeout is enforced by disposing the published activation.
-  const startSignal = deps.signal ?? new AbortController().signal
+  // Per-turn and plugin-lifetime cancellation both cancel before publication and
+  // abort the result wait; the timeout is enforced by disposing the activation.
+  const startSignal = mergeSignals([turnSignal, deps.signal])
 
   try {
     const outcome = await runChildConsolidation(
@@ -583,7 +592,7 @@ async function consolidateChild(
         transcript: renderTranscript(capture),
         signal: startSignal,
         timeoutMs: child.timeoutMs,
-        lifetimeSignal: deps.signal,
+        lifetimeSignal: startSignal,
         projectDir: deps.projectDir,
         maxMutations: MAX_ACTIONS_PER_RUN,
         ...(child.registry === undefined ? {} : { registry: child.registry }),
@@ -605,7 +614,7 @@ async function consolidateChild(
     return { ran: true, reason, applied, rejected }
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
-    if (deps.signal?.aborted) {
+    if (startSignal.aborted) {
       return { ran: false, reason: 'consolidation cancelled', applied: [], rejected: [] }
     }
     if (/not registered|UNSUPPORTED_CAPABILITY|reserved child ids|cannot be narrowed|no tools\.restrict/i.test(detail)) {
@@ -617,7 +626,7 @@ async function consolidateChild(
     // setting). The direct model path needs no subagent and still consolidates.
     if (deps.llm !== undefined && deps.model !== undefined) {
       deps.log(`consolidation child unavailable (${detail}); using the direct model path`)
-      return await consolidateDirect(deps, capture, reason, decision)
+      return await consolidateDirect(deps, capture, reason, decision, turnSignal)
     }
     return { ran: false, reason: `child error: ${detail}`, applied: [], rejected: [] }
   }

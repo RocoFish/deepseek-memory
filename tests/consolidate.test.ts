@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { MAX_ACTIONS_PER_RUN, applyActions, consolidateDirect, parseProposal, renderTranscript, validateAction } from '../src/consolidate.ts'
+import { MAX_ACTIONS_PER_RUN, applyActions, consolidateDirect, consolidateTurn, parseProposal, renderTranscript, validateAction } from '../src/consolidate.ts'
 import { MemoryRuntime, STORE_FILE } from '../src/runtime.ts'
 import type { MemoryConfig } from '../src/config.ts'
 import { configFixture } from './fixtures.ts'
@@ -296,5 +296,59 @@ test('fallback consolidation reports a failed stream finish as an error rather t
     assert.equal(outcome.ran, false)
     assert.match(outcome.reason, /provider exploded/)
     assert.ok(warns.some(message => /provider exploded/.test(message)))
+  } finally { box.cleanup() }
+})
+
+test('a per-turn abort signal cancels a child consolidation instead of falling back', async () => {
+  const box = sandbox({ consolidation: 'always' })
+  try {
+    const controller = new AbortController()
+    let reservation: { id: string; markNarrowed(): void; isNarrowed(): boolean; release(): void } | undefined
+    let started = false
+    let disposed = false
+    const subagents = {
+      async startActivation() {
+        started = true
+        reservation!.markNarrowed()
+        return {
+          result: new Promise(() => { /* held until the turn signal aborts */ }),
+          dispose: () => { disposed = true; return Promise.resolve() },
+        }
+      },
+    }
+    const registry = {
+      reserve() {
+        reservation = {
+          id: 'child-turn-signal',
+          markNarrowed() {},
+          isNarrowed() { return true },
+          release() {},
+        }
+        return reservation
+      },
+    }
+    const pending = consolidateTurn({
+      runtime: box.runtime,
+      config: configFixture({ consolidation: 'always' }),
+      llm: undefined,
+      model: undefined,
+      toUserMessages: () => [],
+      log: () => {},
+      warn: () => {},
+      child: {
+        subagents: subagents as never,
+        provider: 'spawn',
+        parent: {} as never,
+        timeoutMs: 5_000,
+        registry: registry as never,
+      },
+    }, { userTexts: ['记住这个'], assistantTexts: ['好'] }, controller.signal)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(started, true)
+    controller.abort()
+    const outcome = await pending
+    assert.equal(disposed, true, 'the published child is disposed when the turn signal aborts')
+    assert.equal(outcome.ran, false)
+    assert.match(outcome.reason, /cancelled/)
   } finally { box.cleanup() }
 })

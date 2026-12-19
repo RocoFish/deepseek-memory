@@ -54,8 +54,9 @@ export declare function listSnapshots(runtime: MemoryRuntime, projectDir?: strin
 /** Load and validate one snapshot by id. */
 export declare function loadSnapshot(runtime: MemoryRuntime, id: string, projectDir?: string | null): SnapshotFile;
 /**
- * Enforce per-kind retention, oldest first. Failures are swallowed: pruning
- * is hygiene, and losing hygiene must never lose the snapshots themselves.
+ * Enforce per-kind retention. `listSnapshots` returns newest first, so keep the
+ * leading `keep` entries and delete the oldest tail. Failures are swallowed:
+ * pruning is hygiene, and losing hygiene must never lose the snapshots themselves.
  */
 export declare function pruneSnapshots(runtime: MemoryRuntime, projectDir?: string | null): void;
 /**

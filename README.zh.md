@@ -317,9 +317,10 @@ confidence、再按新旧裁决——败者以 **shadowed** 身份留在库里�
   写入，不跟随符号链接、不覆盖文件；`include_user` 默认 `false`，个人记忆只有显式
   要求时才导出。一卡一 Markdown + YAML frontmatter，附一份人打开就能懂的
   `INDEX.md`（`markdown`）；一卡一行、可 diff 可机读的 JSONL（`jsonl`）；或全量
-  打包 zip（`zip`）。`MANIFEST.json` 用 SHA-256 给每个文件签名；形似凭证的串
-  （token、PAT、私钥）**默认打码并按类计数**，绝不原样落盘；`format: "verify"`
-  在同一导出根内校验导出，点名缺失、被改动或不安全的文件。
+  打包 zip（`zip`）。`MANIFEST.json` 用 SHA-256 和字节数给每个文件签名；形似
+  凭证的串（token、PAT、私钥）**默认打码并按类计数**，绝不原样落盘；
+  `format: "verify"` 在同一导出根内校验导出，点名缺失、被改动、不安全或大小
+  不符的文件，并对不完整的目录扫描给出提示。
 
 ## 设计说明
 

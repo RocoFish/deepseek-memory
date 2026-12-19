@@ -26,12 +26,14 @@
  *
  * @module deepseek-memory/typecheck
  */
-import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SubagentActivation, SubagentActivationSpec, SubagentResult, SubagentRuntime } from '@deepseek-ai/dsh-subagent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
 import type { PromptSectionOrderName } from '@deepseek-ai/dsh-system-prompt'
-import type { ObjectJsonSchema } from './define.ts'
+import type { ToolDefinition as SdkToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { ObjectJsonSchema, ToolDefinition } from './define.ts'
+import type { createMemoryUserMessage } from './message.ts'
 import type { SubagentConsolidator, SubagentRunLike, SubagentStartLike } from './subagent.ts'
 
 type Assert<T extends true> = T
@@ -84,3 +86,10 @@ export type _PersonaOrderPinned = Assert<
 export type _StructuredOutputToolPinned = Assert<
   'structured_output' extends typeof import('@deepseek-ai/dsh-subagent').STRUCTURED_OUTPUT_TOOL ? true : never
 >
+
+// The vendored definition helper must stay assignable to the SDK's registered
+// tool shape, so adding/removing a required field fails at compile time.
+export type _ToolDefinitionFitsSdk = Assert<ToolDefinition extends SdkToolDefinition ? true : never>
+
+// The local message constructor must keep producing a valid SDK UserMessage.
+export type _MemoryMessageFitsSdk = Assert<ReturnType<typeof createMemoryUserMessage> extends UserMessage ? true : never>

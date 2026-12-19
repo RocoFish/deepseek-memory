@@ -84,13 +84,9 @@ export interface ResolutionResult {
 const READABLE_SCOPES: ReadonlySet<MemoryScope> = new Set(['project', 'personal-global', 'personal-topic'])
 
 /** Whether one card is visible to a reader in this context. */
-function isReadable(entry: MemoryEntry, context: ResolutionContext): boolean {
+function isReadable(entry: MemoryEntry, inPlay: ReadonlySet<string>): boolean {
   if (!READABLE_SCOPES.has(entry.scope)) return false
-  if (entry.scope === 'personal-topic') {
-    if (context.subjects === undefined || context.subjects.length === 0) return false
-    const inPlay = new Set(context.subjects.map(subject => subject.trim().toLowerCase()).filter(subject => subject !== ''))
-    return inPlay.has(entry.subject.trim().toLowerCase())
-  }
+  if (entry.scope === 'personal-topic') return inPlay.has(entry.subject.trim().toLowerCase())
   return true
 }
 
@@ -106,36 +102,46 @@ function isReadable(entry: MemoryEntry, context: ResolutionContext): boolean {
  * reason a card is in force is why it beat the strongest alternative, and
  * that must be right no matter what order the candidates arrived in.
  */
-function pickWinner(candidates: readonly MemoryEntry[]): { winner: MemoryEntry; decidedBy: 'scope' | 'confidence' | 'recency' } {
-  const select = (pool: readonly MemoryEntry[]): MemoryEntry => {
-    let winner = pool[0]!
+function pickWinner(candidates: readonly MemoryEntry[]): {
+  winner: MemoryEntry
+  winnerIndex: number
+  decidedBy: 'scope' | 'confidence' | 'recency'
+} {
+  type Choice = { entry: MemoryEntry; index: number }
+  const select = (pool: readonly Choice[]): Choice => {
+    let best = pool[0]!
     for (const candidate of pool.slice(1)) {
-      const scopeDelta = SCOPE_PRECEDENCE[candidate.scope] - SCOPE_PRECEDENCE[winner.scope]
+      const winner = best.entry
+      const scopeDelta = SCOPE_PRECEDENCE[candidate.entry.scope] - SCOPE_PRECEDENCE[winner.scope]
       if (scopeDelta < 0) {
-        winner = candidate
+        best = candidate
         continue
       }
       if (scopeDelta > 0) continue
-      const confidenceDelta = CONFIDENCE_PRECEDENCE[candidate.confidence] - CONFIDENCE_PRECEDENCE[winner.confidence]
+      const confidenceDelta = CONFIDENCE_PRECEDENCE[candidate.entry.confidence] - CONFIDENCE_PRECEDENCE[winner.confidence]
       if (confidenceDelta < 0) {
-        winner = candidate
+        best = candidate
         continue
       }
       if (confidenceDelta > 0) continue
-      if (candidate.updatedAt > winner.updatedAt
-        || (candidate.updatedAt === winner.updatedAt && candidate.id < winner.id)) winner = candidate
+      if (candidate.entry.updatedAt > winner.updatedAt
+        || (candidate.entry.updatedAt === winner.updatedAt && candidate.entry.id < winner.id)) best = candidate
     }
-    return winner
+    return best
   }
-  const winner = select(candidates)
+  const choices: Choice[] = candidates.map((entry, index) => ({ entry, index }))
+  const winnerChoice = select(choices)
+  const winner = winnerChoice.entry
   // A single-card group has no runner-up; the view suppresses decidedBy when
   // there is no shadowed card.
-  if (candidates.length < 2) return { winner, decidedBy: 'recency' }
-  const runnerUp = select(candidates.filter(candidate => candidate.id !== winner.id))
+  if (choices.length < 2) return { winner, winnerIndex: winnerChoice.index, decidedBy: 'recency' }
+  // Distinguish cards by position, not id: cross-tier or hand-edited cards can
+  // share an id without being the same card.
+  const runnerUp = select(choices.filter(choice => choice.index !== winnerChoice.index)).entry
   let decidedBy: 'scope' | 'confidence' | 'recency' = 'recency'
   if (SCOPE_PRECEDENCE[winner.scope] !== SCOPE_PRECEDENCE[runnerUp.scope]) decidedBy = 'scope'
   else if (CONFIDENCE_PRECEDENCE[winner.confidence] !== CONFIDENCE_PRECEDENCE[runnerUp.confidence]) decidedBy = 'confidence'
-  return { winner, decidedBy }
+  return { winner, winnerIndex: winnerChoice.index, decidedBy }
 }
 
 /**
@@ -152,6 +158,9 @@ function pickWinner(candidates: readonly MemoryEntry[]): { winner: MemoryEntry; 
 export function resolveEffective(entries: readonly MemoryEntry[], context: ResolutionContext = {}): ResolutionResult {
   const excluded: { entry: MemoryEntry; reason: 'status' | 'scope-not-readable' | 'subject-not-in-play' | 'imported' }[] = []
   const candidates: MemoryEntry[] = []
+  const inPlay = new Set(
+    (context.subjects ?? []).map(subject => subject.trim().toLowerCase()).filter(subject => subject !== ''),
+  )
   for (const entry of entries) {
     if (entry.scope === 'imported') {
       excluded.push({ entry, reason: 'imported' })
@@ -161,7 +170,7 @@ export function resolveEffective(entries: readonly MemoryEntry[], context: Resol
       excluded.push({ entry, reason: 'status' })
       continue
     }
-    if (!isReadable(entry, context)) {
+    if (!isReadable(entry, inPlay)) {
       excluded.push({
         entry,
         reason: entry.scope === 'personal-topic' ? 'subject-not-in-play' : 'scope-not-readable',
@@ -181,13 +190,13 @@ export function resolveEffective(entries: readonly MemoryEntry[], context: Resol
 
   const groups: ResolvedGroup[] = []
   for (const bucket of byGroup.values()) {
-    const { winner, decidedBy } = pickWinner(bucket)
+    const { winner, winnerIndex, decidedBy } = pickWinner(bucket)
     groups.push({
       subject: winner.subject,
       key: winner.key,
       effective: winner,
       decidedBy,
-      shadowed: bucket.filter(entry => entry.id !== winner.id),
+      shadowed: bucket.filter((_entry, index) => index !== winnerIndex),
     })
   }
   groups.sort((left, right) => SCOPE_PRECEDENCE[left.effective.scope] - SCOPE_PRECEDENCE[right.effective.scope])

@@ -26,12 +26,14 @@
  *
  * @module deepseek-memory/typecheck
  */
-import type { ContentBlock } from '@deepseek-ai/dsh-llm';
+import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm';
 import type { SubagentActivation, SubagentActivationSpec, SubagentResult, SubagentRuntime } from '@deepseek-ai/dsh-subagent';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PromptSectionOrderName } from '@deepseek-ai/dsh-system-prompt';
-import type { ObjectJsonSchema } from './define.ts';
+import type { ToolDefinition as SdkToolDefinition } from '@deepseek-ai/dsh-tools';
+import type { ObjectJsonSchema, ToolDefinition } from './define.ts';
+import type { createMemoryUserMessage } from './message.ts';
 import type { SubagentConsolidator, SubagentRunLike, SubagentStartLike } from './subagent.ts';
 type Assert<T extends true> = T;
 export type _ServiceRecognized = Assert<'startActivation' extends keyof SubagentRuntime ? true : never>;
@@ -54,4 +56,6 @@ export type _ActivationResultFitsReceipt = Assert<SubagentResult extends Awaited
 export type _PersonaSectionNamePinned = Assert<'deployment:persona-prefix' extends typeof import('@deepseek-ai/dsh-system-prompt').PERSONA_PREFIX_SECTION ? true : never>;
 export type _PersonaOrderPinned = Assert<'DEPLOYMENT_PERSONA_PREFIX' extends PromptSectionOrderName ? true : never>;
 export type _StructuredOutputToolPinned = Assert<'structured_output' extends typeof import('@deepseek-ai/dsh-subagent').STRUCTURED_OUTPUT_TOOL ? true : never>;
+export type _ToolDefinitionFitsSdk = Assert<ToolDefinition extends SdkToolDefinition ? true : never>;
+export type _MemoryMessageFitsSdk = Assert<ReturnType<typeof createMemoryUserMessage> extends UserMessage ? true : never>;
 export {};

@@ -2,6 +2,64 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 1.2.1
+
+Follow-up fixes from the second audit pass (snapshot/export/scope/type details).
+
+**Fixed — snapshots and exports**
+
+- Snapshot retention was reversed: `listSnapshots()` returns newest first, but
+  `pruneSnapshots()` deleted the leading entries (the newest) and kept the
+  oldest. Pruning now keeps the newest `keep` snapshots per kind and deletes
+  the oldest tail.
+- `snapshotDir()` now uses `lstatSync`, so a dangling symlink no longer passes
+  the `existsSync` check. `listSnapshots()` skips symlinked/non-regular files
+  and invalid metadata; `loadSnapshot()` refuses symlinked files, wraps JSON
+  parse errors in `MEMORY_SNAPSHOT_MALFORMED`, and validates `kind`, `trigger`,
+  finite `createdAt`, and `tiers` shape (including per-tier files). Temp-file
+  cleanup only removes regular `.tmp-` files.
+- `writeBundle()` without an explicit `root` now checks every existing path
+  component for symlinks. `verifyExport()` rejects a symlinked destination,
+  validates manifest `bytes` against actual size, reports corrupt manifest rows
+  instead of dropping them, and returns `truncated: true` (with
+  `scan:truncated`) when the depth/file scan limit is reached; the tool output
+  notes an incomplete scan. `memory-export.zip` remains an allowed non-manifest
+  member and is still checked as a regular file.
+
+**Fixed — scope, arbitration, prompts, and types**
+
+- `pickWinner()` and `resolveEffective()` distinguish cards by candidate
+  position rather than `id`, so cross-tier/hand-edited cards sharing an id no
+  longer crash runner-up selection or disappear from `shadowed`.
+- `buildArbitrationView()` maps tier and group membership by entry object
+  identity, preserving correct tier attribution for duplicate ids and flagging
+  low-confidence cards that share an id with a grouped card. Imported-card
+  association reuses `groupKey()`; `personal-topic` subjects are normalized
+  once per resolution.
+- `renderMemory()` sanitizes entry text again at the render boundary as defense
+  in depth.
+- Child consolidation merges the per-turn abort signal with the plugin lifetime
+  signal, so cancelling a turn cancels the run instead of being mistaken for a
+  child failure that falls back to a direct request.
+- `validateArgs()` reads declared properties with `Object.hasOwn`, so prototype
+  keys such as `toString`/`constructor` cannot match a schema property.
+- Added compile-time assertions that the local `ToolDefinition` fits the SDK's
+  `ToolDefinition` and the message helper returns an SDK `UserMessage`.
+- `createMemoryUserMessage()` now freezes its text block as well as the outer
+  message and content array.
+
+**Tests / docs**
+
+- Added regression coverage for snapshot retention order, malformed/symlinked
+  snapshots, export symlink parents, verify bytes/corrupt rows/truncation,
+  cross-tier duplicate ids, prompt sanitization, turn-signal cancellation,
+  prototype-key validation, and message block immutability; `tests/run.ts`
+  includes the new `message.test.ts`.
+- CI workflow updates (multi-OS matrix, tests before build, sandbox test, and
+  committed-lib drift check) remain deferred because the release token lacks
+  GitHub `Workflows` write permission; the existing workflow is unchanged in
+  this release.
+
 ## 1.2.0
 
 Security, lifecycle, and data-integrity fixes from the v2 audit of 1.1.1.

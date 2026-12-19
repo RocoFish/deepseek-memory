@@ -98,8 +98,11 @@ export function buildArbitrationView(
   tiered: readonly TieredEntry[],
   context: ResolutionContext = {},
 ): ArbitrationView {
-  const tierById = new Map<string, MemoryTier>()
-  for (const { tier, entry } of tiered) tierById.set(entry.id, tier)
+  // Key by object identity, not id: a hand-edited project store and user store
+  // can carry the same id without being the same card.
+  const tierByEntry = new Map<MemoryEntry, MemoryTier>()
+  for (const { tier, entry } of tiered) tierByEntry.set(entry, tier)
+  const tierOf = (entry: MemoryEntry): MemoryTier => tierByEntry.get(entry) ?? 'user'
 
   const { groups, excluded } = resolveEffective(
     tiered.map(({ entry }) => entry),
@@ -109,13 +112,13 @@ export function buildArbitrationView(
   const arbitrationGroups: ArbitrationGroup[] = groups.map((group) => {
     const cards: ArbitrationCard[] = [
       {
-        tier: tierById.get(group.effective.id) ?? 'user',
+        tier: tierOf(group.effective),
         entry: group.effective,
         layer: 'effective',
         disputed: group.effective.status === 'disputed',
       },
       ...group.shadowed.map((entry): ArbitrationCard => ({
-        tier: tierById.get(entry.id) ?? 'user',
+        tier: tierOf(entry),
         entry,
         layer: 'shadowed',
         disputed: entry.status === 'disputed',
@@ -128,32 +131,25 @@ export function buildArbitrationView(
       cards,
     }
   })
+  const groupByKey = new Map(arbitrationGroups.map(group => [groupKey(group.subject, group.key), group]))
 
   const flagged: ArbitrationFlagged[] = []
-  const groupKeys = new Set(
-    arbitrationGroups.map(group => groupKey(group.subject, group.key)),
-  )
   for (const { entry, reason } of excluded) {
     if (reason === 'status') continue
     if (reason === 'imported') {
       // An imported card that shares a live group's (subject, key) is shown as
       // that group's pending layer; an unclaimed one is flagged on its own.
-      const claimed = groupKeys.has(groupKey(entry.subject, entry.key))
-      if (claimed) {
-        const group = arbitrationGroups.find(candidate =>
-          candidate.subject.trim().toLowerCase() === entry.subject.trim().toLowerCase()
-          && candidate.key.trim().toLowerCase() === entry.key.trim().toLowerCase())
-        if (group !== undefined) {
-          ;(group.cards as ArbitrationCard[]).push({
-            tier: tierById.get(entry.id) ?? 'user',
-            entry,
-            layer: 'pending',
-            disputed: false,
-          })
-        }
-        continue
+      const group = groupByKey.get(groupKey(entry.subject, entry.key))
+      if (group !== undefined) {
+        ;(group.cards as ArbitrationCard[]).push({
+          tier: tierOf(entry),
+          entry,
+          layer: 'pending',
+          disputed: false,
+        })
+      } else {
+        flagged.push({ tier: tierOf(entry), entry, reason: 'imported' })
       }
-      flagged.push({ tier: tierById.get(entry.id) ?? 'user', entry, reason: 'imported' })
       continue
     }
     // subject-not-in-play cards are invisible by rule, not by problem; the
@@ -181,7 +177,7 @@ export function buildArbitrationView(
   // they are in force somewhere but should not stay that way unconfirmed. Only
   // cards not already in a group are flagged — in-group weakness shows as the
   // group itself, with the decidedBy reason explaining the win.
-  const groupedIds = new Set(arbitrationGroups.flatMap(group => group.cards.map(card => card.entry.id)))
+  const groupedEntries = new Set<MemoryEntry>(arbitrationGroups.flatMap(group => group.cards.map(card => card.entry)))
   // Tier violations are about *where a card lives*, not which group it belongs
   // to: a personal card that escaped into the project store competes normally
   // and is still flagged as misplaced. Flagged once per card, in stable order.
@@ -189,7 +185,7 @@ export function buildArbitrationView(
     if (detectScopeViolation(entry, tier)) flagged.push({ tier, entry, reason: 'scope-violation' })
   }
   for (const { tier, entry } of tiered) {
-    if (groupedIds.has(entry.id)) continue
+    if (groupedEntries.has(entry)) continue
     if (entry.status !== 'active' && entry.status !== 'disputed') continue
     if (entry.scope === 'imported') continue
     if (entry.confidence === 'low') flagged.push({ tier, entry, reason: 'low-confidence' })
@@ -214,7 +210,7 @@ export function competingCards(winner: MemoryEntry, candidates: readonly TieredE
   const subject = winner.subject.trim().toLowerCase()
   const key = winner.key.trim().toLowerCase()
   return candidates.filter(({ entry }) =>
-    entry.id !== winner.id
+    entry !== winner
     && entry.status !== 'superseded'
     && entry.status !== 'archived'
     && entry.scope !== 'imported'

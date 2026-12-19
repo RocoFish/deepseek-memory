@@ -177,3 +177,12 @@ test('equal timestamps break ties by stable id order', () => {
   const reverse = resolveEffective([b, a]).groups[0]!
   assert.equal(forward.effective.id, reverse.effective.id, 'the winner must not depend on input order')
 })
+
+test('same-id cards in one group do not crash winner selection or drop shadowed cards', () => {
+  const first = card({ scope: 'project', subject: 's', key: 'k', text: 'project value', updatedAt: 10 })
+  const second = { ...card({ scope: 'personal-global', subject: 's', key: 'k', text: 'personal value', updatedAt: 10 }), id: first.id }
+  const result = resolveEffective([first, second])
+  assert.equal(result.groups.length, 1)
+  assert.equal(result.groups[0]!.shadowed.length, 1, 'the same-id competitor remains visible as shadowed')
+  assert.equal(result.groups[0]!.shadowed[0]!.text, 'personal value')
+})
