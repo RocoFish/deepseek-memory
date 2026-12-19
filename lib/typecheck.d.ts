@@ -9,37 +9,49 @@
  * one — a changed parameter list would simply stop matching, or worse, keep
  * matching in one direction only.
  *
- * These assignments close that gap at zero runtime cost. They are never executed:
- * every statement is a type assertion over a `declare`d value, and the module
- * exports nothing.
+ * Every check here is a type-level assertion: the module has no runtime
+ * statements and emits no executable code, so importing the built module cannot
+ * fail on erased bindings.
  *
  * Checked against the DSH 0.3 line (`@deepseek-ai/dsh-subagent@0.3.0-rc.4`):
  * `startActivation()` is the only start entry point and builds a local child
  * from an `agentPreset` or the parent's composition. The plugin narrows its own
  * child through the serial `agent/created` hook (see `narrowConsolidatorChild`
  * in `subagent.ts`) and pins the pieces of the 0.3 contract it relies on:
- * `SubagentConsolidator.startActivation` fits `SubagentRuntime`, an activation
- * remains usable as the plugin's run handle, its result fits the receipt shape,
- * and the persona section name / order and structured-output tool name match
- * the SDK constants.
+ * `SubagentConsolidator.startActivation` fits `SubagentRuntime`, the activation
+ * request built by `runChildConsolidation` fits `SubagentActivationSpec`, an
+ * activation remains usable as the plugin's run handle, its result fits the
+ * receipt shape, and the persona section name / order and structured-output tool
+ * name match the SDK constants.
  *
  * @module deepseek-memory/typecheck
  */
-import type { SubagentActivationSpec, SubagentRuntime } from '@deepseek-ai/dsh-subagent';
+import type { ContentBlock } from '@deepseek-ai/dsh-llm';
+import type { SubagentActivation, SubagentActivationSpec, SubagentResult, SubagentRuntime } from '@deepseek-ai/dsh-subagent';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { Context } from '@deepseek-ai/cordis';
 import type { PromptSectionOrderName } from '@deepseek-ai/dsh-system-prompt';
+import type { ObjectJsonSchema } from './define.ts';
 import type { SubagentConsolidator, SubagentRunLike, SubagentStartLike } from './subagent.ts';
-export declare const _serviceRecognized: {
-    readonly startActivation: unknown;
-};
-export declare const _serviceFitsConsolidator: SubagentConsolidator;
-export declare const _ctxHasSubagents: () => SubagentRuntime;
-export declare function _parentIsAgent(request: SubagentStartLike): Agent;
-export declare const _specRecognized: SubagentActivationSpec;
-export declare const _activationFitsRunHandle: SubagentRunLike;
-export declare const _activationResultFitsReceipt: Awaited<SubagentRunLike['result']>;
 type Assert<T extends true> = T;
-type _PersonaSectionNamePinned = Assert<'deployment:persona-prefix' extends typeof import('@deepseek-ai/dsh-system-prompt').PERSONA_PREFIX_SECTION ? true : never>;
-type _PersonaOrderPinned = Assert<'DEPLOYMENT_PERSONA_PREFIX' extends PromptSectionOrderName ? true : never>;
-type _StructuredOutputToolPinned = Assert<'structured_output' extends typeof import('@deepseek-ai/dsh-subagent').STRUCTURED_OUTPUT_TOOL ? true : never>;
-export type { _PersonaSectionNamePinned, _PersonaOrderPinned, _StructuredOutputToolPinned };
+export type _ServiceRecognized = Assert<'startActivation' extends keyof SubagentRuntime ? true : never>;
+export type _ServiceFitsConsolidator = Assert<SubagentRuntime extends SubagentConsolidator ? true : never>;
+export type _CtxHasSubagents = Assert<Context['subagents'] extends SubagentRuntime ? true : never>;
+export type _ParentIsAgent = Assert<SubagentStartLike['parent'] extends Agent ? true : never>;
+type BuiltActivationRequest = {
+    readonly provider: string;
+    readonly label: string;
+    readonly childId: SubagentActivationSpec['childId'];
+    readonly prompt: ContentBlock[];
+    readonly parent: Agent;
+    readonly signal: AbortSignal;
+    readonly delivery: 'caller';
+    readonly outputSchema: ObjectJsonSchema;
+};
+export type _SpecRecognized = Assert<BuiltActivationRequest extends SubagentActivationSpec ? true : never>;
+export type _ActivationFitsRunHandle = Assert<SubagentActivation extends SubagentRunLike ? true : never>;
+export type _ActivationResultFitsReceipt = Assert<SubagentResult extends Awaited<SubagentRunLike['result']> ? true : never>;
+export type _PersonaSectionNamePinned = Assert<'deployment:persona-prefix' extends typeof import('@deepseek-ai/dsh-system-prompt').PERSONA_PREFIX_SECTION ? true : never>;
+export type _PersonaOrderPinned = Assert<'DEPLOYMENT_PERSONA_PREFIX' extends PromptSectionOrderName ? true : never>;
+export type _StructuredOutputToolPinned = Assert<'structured_output' extends typeof import('@deepseek-ai/dsh-subagent').STRUCTURED_OUTPUT_TOOL ? true : never>;
+export {};

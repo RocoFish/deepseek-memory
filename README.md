@@ -176,9 +176,11 @@ every teaching error still applies. That is also why the plugin does not trust t
 child's self-report: it compares **store revisions** across the run and treats a
 claimed-but-absent change as a failure.
 
-Without a mounted subagent provider or a start entry point it can narrow, the plugin
-falls back to a direct model request that returns a JSON change set, which the plugin
-validates action by action, bounds per run, and applies atomically per tier. The child path is strictly better;
+Without a mounted subagent provider or a start entry point it can narrow — and also
+when the child start itself fails, such as a configured provider that is not
+registered — the plugin falls back to a direct model request that returns a JSON
+change set, which the plugin validates action by action, bounds per run, and applies
+atomically per tier. The child path is strictly better;
 the fallback exists so a deployment without subagents still consolidates.
 
 ## Security model
@@ -218,7 +220,9 @@ The guarantees that hold on `main`:
   backups is validated before any write or prune: a symlink, a non-directory, or
   any path escaping the tier is refused with `MEMORY_STORE_ESCAPE`, and backup
   files are created with exclusive-create flags, so a planted symlink cannot
-  redirect history writes (or deletions) outside the store.
+  redirect history writes (or deletions) outside the store. The `snapshots/` and
+  default `exports/` directories get the same symlink/redirect check before
+  snapshot reads, writes, pruning, or export writes.
 - **Atomic, serialized writes.** Commits run under a per-tier lock file with
   stale-lock reclaim (30 s), a disk-revision re-check inside the lock, and a
   unique-temp-file + rename write — an interrupted write never leaves a

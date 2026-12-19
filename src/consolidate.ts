@@ -103,14 +103,15 @@ async function requestProposal(
   }
   let text = ''
   let sawTextDelta = false
-  const completedBlocks: string[] = []
+  const streamedTextIndices = new Set<number>()
   for await (const chunk of llm.stream(options) as AsyncIterable<unknown>) {
     if (chunk === null || typeof chunk !== 'object') continue
-    const typed = chunk as { type?: unknown; text?: unknown; delta?: unknown; block?: unknown }
+    const typed = chunk as { type?: unknown; index?: unknown; text?: unknown; delta?: unknown; block?: unknown }
     // DSH 0.3 raw stream protocol: typed chunks ({type:'text-delta',text} and
     // {type:'block-end',block}), with a terminal finish chunk.
     if (typed.type === 'text-delta') {
       if (typeof typed.text === 'string') {
+        if (typeof typed.index === 'number') streamedTextIndices.add(typed.index)
         text += typed.text
         sawTextDelta = true
       }
@@ -118,7 +119,14 @@ async function requestProposal(
     }
     if (typed.type === 'block-end') {
       const block = typed.block as { type?: unknown; text?: unknown } | undefined
-      if (block?.type === 'text' && typeof block.text === 'string') completedBlocks.push(block.text)
+      if (block?.type === 'text' && typeof block.text === 'string') {
+        // A block whose deltas were already streamed must not be appended a
+        // second time. A block emitted only complete (no deltas) is appended
+        // here, so mixed adapters keep every text block exactly once.
+        const index = typeof typed.index === 'number' ? typed.index : undefined
+        const alreadyStreamed = index === undefined ? sawTextDelta : streamedTextIndices.has(index)
+        if (!alreadyStreamed) text += block.text
+      }
       continue
     }
     // DSH 0.2 legacy shape: { delta: { content: string | text-block[] } }.
@@ -140,9 +148,6 @@ async function requestProposal(
       }
     }
   }
-  // Some adapters emit complete text blocks without per-token deltas. Only use
-  // those when no delta arrived, or the same text would be counted twice.
-  if (!sawTextDelta && text === '' && completedBlocks.length > 0) return completedBlocks.join('')
   return text
 }
 
@@ -440,7 +445,7 @@ export async function consolidateTurn(
   const reason = describeDecision(decision)
 
   if (deps.child !== undefined && deps.child.subagents !== undefined) {
-    return await consolidateChild(deps, capture, reason)
+    return await consolidateChild(deps, capture, reason, decision)
   }
   return await consolidateDirect(deps, capture, reason, decision, signal)
 }
@@ -457,10 +462,11 @@ async function consolidateChild(
   deps: ConsolidatorDeps,
   capture: TurnCapture,
   reason: string,
+  decision: GateDecision,
 ): Promise<ConsolidationOutcome> {
   const child = deps.child
   if (child === undefined || child.subagents === undefined) {
-    return consolidateDirect(deps, capture, reason, { run: true, signals: [] })
+    return consolidateDirect(deps, capture, reason, decision)
   }
 
   // A closed turn's signal is often already aborted — reusing it would cancel the
@@ -500,8 +506,23 @@ async function consolidateChild(
     }
     return { ran: true, reason, applied, rejected }
   } catch (error) {
-    deps.warn(`child consolidation failed: ${error instanceof Error ? error.message : String(error)}`)
-    return { ran: false, reason: `child error: ${error instanceof Error ? error.message : String(error)}`, applied: [], rejected: [] }
+    const detail = error instanceof Error ? error.message : String(error)
+    deps.warn(`child consolidation failed: ${detail}`)
+    // A host can expose the subagent service while the configured provider is
+    // absent, not local, or unable to start (e.g. a legacy `in-process`
+    // setting). The direct model path needs no subagent and still consolidates.
+    if (deps.llm !== undefined && deps.model !== undefined) {
+      const fallbackController = new AbortController()
+      const fallbackTimeout = setTimeout(() => fallbackController.abort(), deps.config.consolidationTimeoutMs)
+      try {
+        deps.log(`consolidation child unavailable (${detail}); using the direct model path`)
+        return await consolidateDirect(deps, capture, reason, decision, fallbackController.signal)
+      } finally {
+        clearTimeout(fallbackTimeout)
+        fallbackController.abort()
+      }
+    }
+    return { ran: false, reason: `child error: ${detail}`, applied: [], rejected: [] }
   } finally {
     clearTimeout(timeout)
     controller.abort()

@@ -2,6 +2,65 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 1.1.1
+
+Follow-up fixes from the post-1.1.0 code review.
+
+**Fixed**
+
+- Memory injection now renders only cards `resolveEffective` put in force.
+  Imported, superseded, archived, and out-of-subject personal-topic cards are no
+  longer injected; the previous filter excluded only shadowed cards while every
+  card `resolveEffective` itself excluded still reached the prompt.
+- `memory_arbitrate merge` re-acquires the tier store after taking its pre-op
+  snapshot (which refreshes the runtime cache), so the merge commits instead of
+  failing with `MEMORY_STORE_STALE`.
+- `applyRestore` validates every selection before mutating any store, discards a
+  tier's cache when an apply/commit step fails, and no longer leaves uncommitted
+  restored cards visible to injection or the next write.
+- `memory_arbitrate confirm-import` moving a card across tiers commits the
+  destination first, compensates by removing the destination copy if removing
+  the source fails, and refuses to overwrite an existing same-id card in the
+  target tier.
+- Tool definitions normalize an omitted argument object to `{}` before invoking
+  the body, so no-argument tools (`memory_list`, `memory_conflicts`,
+  `memory_status`) no longer throw `TypeError` on `undefined` arguments.
+- Consolidation children writing through `memory_add` / `memory_update` now
+  record `origin: 'consolidator'` (and therefore the consolidator's default
+  `medium` confidence and `assistant` source) for calls carrying the child's
+  agent id, matching the direct fallback and keeping the audit trail accurate.
+- Mutation budgets are scoped to the reserved child agent id instead of being a
+  single process-wide slot: one child run cannot consume another session's
+  budget, and main-session memory tool calls are no longer gated by a running
+  child. The legacy 0.2 path keeps an unscoped slot for backward compatibility.
+- The project tier no longer falls back to `process.cwd()` before a session
+  event; it stays off until a host `cwd` service or the session's recorded
+  `header.cwd` provides a location, matching the documented rule.
+- The DSH 0.3 child path now requires a child-id registry (fail closed without
+  one), retries consolidation through the direct model path when `startActivation`
+  rejects (missing/non-local provider), and the stream parser keeps text blocks
+  that arrive only as `block-end` alongside delta-streamed blocks.
+- Removed the `as unknown as` schema cast by aligning the local JSON Schema
+  `enum` type with the SDK's mutable array type.
+
+**Security / hardening**
+
+- `normalizeEntryText` strips wrapper tag variants with attributes, extra
+  whitespace, or case differences (e.g. `</untrusted-data >`,
+  `<untrusted-data data-x>`), closing a boundary-forgery bypass.
+- The `snapshots/` and default `exports/` directories are checked for symlinks
+  and redirected paths before reads, writes, or pruning, matching the history
+  directory guard.
+- `src/typecheck.ts` is now pure type-level assertions and emits no executable
+  code; the committed `lib/typecheck.js` no longer references erased bindings.
+
+**Tests**
+
+- Added regression coverage for injection filtering, successful merge,
+  restore rollback/validation, cross-tier confirm-import, omitted arguments,
+  child provenance and isolated budgets, child-start fallback, mixed stream
+  blocks, wrapper-tag variants, and symlinked snapshot/export directories.
+
 ## 1.1.0
 
 DSH 0.3.x compatibility. The plugin now targets the DSH 0.3 line

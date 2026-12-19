@@ -182,9 +182,10 @@ export declare function runChildConsolidation(deps: {
      */
     readonly maxMutations: number;
     /**
-     * Reservations shared with the plugin's `agent/created` listener. When
-     * present, the DSH 0.3 child is started under a reserved child id and the
-     * run refuses to continue unless that exact child was narrowed.
+     * Reservations shared with the plugin's `agent/created` listener. Required
+     * for the DSH 0.3 `startActivation` path: the child is started under a
+     * reserved child id and the run refuses to continue unless that exact child
+     * was narrowed.
      */
     readonly registry?: ChildRegistry;
 }): Promise<ChildConsolidationOutcome>;

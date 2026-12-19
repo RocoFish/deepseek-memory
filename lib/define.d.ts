@@ -73,7 +73,7 @@ export interface JsonSchemaNode {
     /** Item schema (`type: 'array'` only); absent accepts any item. */
     items?: JsonSchemaNode;
     /** Allowed values for a scalar node. */
-    enum?: readonly (string | number | boolean | null)[];
+    enum?: (string | number | boolean | null)[];
     /** The single allowed value for a scalar node. */
     const?: string | number | boolean | null;
     description?: string;

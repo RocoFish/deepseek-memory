@@ -76,7 +76,7 @@ export interface JsonSchemaNode {
   /** Item schema (`type: 'array'` only); absent accepts any item. */
   items?: JsonSchemaNode
   /** Allowed values for a scalar node. */
-  enum?: readonly (string | number | boolean | null)[]
+  enum?: (string | number | boolean | null)[]
   /** The single allowed value for a scalar node. */
   const?: string | number | boolean | null
   description?: string
@@ -667,9 +667,12 @@ export function defineTool<const S extends ParameterSchemaSpec, const O extends 
       },
     },
     async execute(args: unknown, exec: unknown): Promise<unknown> {
-      const violations = validateArgs(parameters, args)
+      // A no-argument call reaches the definition as `undefined`; the body
+      // expects the validated argument object, so normalize it before calling.
+      const normalized = args === undefined ? {} : args
+      const violations = validateArgs(parameters, normalized)
       if (violations.length > 0) throw new ToolArgsError(violations)
-      return await options.execute(args as InferArgs<S>, exec)
+      return await options.execute(normalized as InferArgs<S>, exec)
     },
   }
 }
