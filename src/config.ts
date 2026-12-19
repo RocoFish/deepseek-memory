@@ -68,7 +68,7 @@ export const DEFAULT_CONFIG: MemoryConfig = {
   consolidation: 'gated',
   minTurnsBetweenRuns: 1,
   keepHistory: true,
-  consolidationSubagentProvider: 'in-process',
+  consolidationSubagentProvider: 'spawn',
   consolidationRouteProvider: undefined,
   consolidationRouteModel: undefined,
   consolidationTimeoutMs: 120_000,

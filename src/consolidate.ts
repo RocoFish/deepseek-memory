@@ -18,14 +18,14 @@
  *
  * @module deepseek-memory/consolidate
  */
-import type { GenerateOptions, LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MemoryConfig } from './config.ts'
 import { describeDecision, evaluateGate, type GateDecision } from './gate.ts'
 import { createMemoryUserMessage } from './message.ts'
 import type { MemoryRuntime } from './runtime.ts'
 import { MemoryError, type MemoryTier } from './store.ts'
-import { runChildConsolidation, type SubagentConsolidator } from './subagent.ts'
+import { runChildConsolidation, type ChildRegistry, type SubagentConsolidator } from './subagent.ts'
 
 /** Hard cap on proposals applied from one run, so one bad run cannot rewrite a whole store. */
 export const MAX_ACTIONS_PER_RUN = 8
@@ -102,21 +102,47 @@ async function requestProposal(
     ...(signal === undefined ? {} : { signal }),
   }
   let text = ''
-  for await (const chunk of llm.stream(options) as AsyncIterable<StreamChunk>) {
-    const delta = (chunk as { delta?: { content?: unknown } }).delta?.content
+  let sawTextDelta = false
+  const completedBlocks: string[] = []
+  for await (const chunk of llm.stream(options) as AsyncIterable<unknown>) {
+    if (chunk === null || typeof chunk !== 'object') continue
+    const typed = chunk as { type?: unknown; text?: unknown; delta?: unknown; block?: unknown }
+    // DSH 0.3 raw stream protocol: typed chunks ({type:'text-delta',text} and
+    // {type:'block-end',block}), with a terminal finish chunk.
+    if (typed.type === 'text-delta') {
+      if (typeof typed.text === 'string') {
+        text += typed.text
+        sawTextDelta = true
+      }
+      continue
+    }
+    if (typed.type === 'block-end') {
+      const block = typed.block as { type?: unknown; text?: unknown } | undefined
+      if (block?.type === 'text' && typeof block.text === 'string') completedBlocks.push(block.text)
+      continue
+    }
+    // DSH 0.2 legacy shape: { delta: { content: string | text-block[] } }.
+    const delta = (typed.delta as { content?: unknown } | undefined)?.content
     if (typeof delta === 'string') {
       text += delta
+      sawTextDelta = true
       continue
     }
     if (Array.isArray(delta)) {
       for (const block of delta) {
         if (block !== null && typeof block === 'object' && (block as { type?: string }).type === 'text') {
           const value = (block as { text?: unknown }).text
-          if (typeof value === 'string') text += value
+          if (typeof value === 'string') {
+            text += value
+            sawTextDelta = true
+          }
         }
       }
     }
   }
+  // Some adapters emit complete text blocks without per-token deltas. Only use
+  // those when no delta arrived, or the same text would be counted twice.
+  if (!sawTextDelta && text === '' && completedBlocks.length > 0) return completedBlocks.join('')
   return text
 }
 
@@ -310,6 +336,11 @@ export interface ConsolidatorDeps {
     readonly parent: Agent
     /** Wall-clock cap for one child run, so a stuck child cannot hold the slot. */
     readonly timeoutMs: number
+    /**
+     * Child-id reservations shared with the plugin's `agent/created` listener,
+     * used by DSH 0.3's startActivation path to identify and narrow the child.
+     */
+    readonly registry?: ChildRegistry
   }
 }
 
@@ -446,7 +477,13 @@ async function consolidateChild(
         log: deps.log,
         warn: deps.warn,
       },
-      { parent: child.parent, transcript: renderTranscript(capture), signal: controller.signal, maxMutations: MAX_ACTIONS_PER_RUN },
+      {
+        parent: child.parent,
+        transcript: renderTranscript(capture),
+        signal: controller.signal,
+        maxMutations: MAX_ACTIONS_PER_RUN,
+        ...(child.registry === undefined ? {} : { registry: child.registry }),
+      },
     )
 
     const applied = outcome.changed

@@ -18,8 +18,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SubagentActivationSpec } from '@deepseek-ai/dsh-subagent'
 import * as plugin from '../src/index.ts'
-import { MEMORY_TOOL_NAMES, type SubagentRunLike, type SubagentStartLike } from '../src/subagent.ts'
+import { CONSOLIDATOR_PERSONA, MEMORY_TOOL_NAMES, PERSONA_PREFIX_SECTION, type SubagentRunLike } from '../src/subagent.ts'
 import { configFixture } from './fixtures.ts'
 
 const userEvent = (text: string, seq: number) => ({
@@ -50,22 +51,30 @@ const routeEvent = (provider: string, model: string) => ({
 function makeCtx(options: {
   omit?: ('subagents' | 'tools' | 'systemPrompt' | 'llm')[]
   /** Called when the plugin starts a child; return the run handle it should see. */
-  onChild?: (request: SubagentStartLike) => SubagentRunLike
+  onChild?: (request: SubagentActivationSpec) => SubagentRunLike
   /** Text chunks the fake LLM streams back on the fallback path. */
   llmReply?: string
   /**
-   * Which subagent surface the fake host exposes. `'start'` (default) is the
-   * pre-0.2.2 per-request entry point; `'activation-only'` mimics DSH 0.2.2,
-   * where `start()` was removed and a fresh child cannot be narrowed.
+   * Which stream chunk shape the fake LLM uses. `'v03'` (default) emits the
+   * DSH 0.3 typed protocol (`text-delta` / `block-end` / `finish`); `'legacy'`
+   * emits the DSH 0.2 `{delta:{content}}` shape.
    */
-  subagentsStyle?: 'start' | 'activation-only'
+  llmStyle?: 'v03' | 'legacy'
+  /**
+   * Which subagent surface the fake host exposes. `'activation'` (default) is
+   * the DSH 0.3 `startActivation()` entry point; `'none'` exposes a subagent
+   * service with no start method at all.
+   */
+  subagentsStyle?: 'activation' | 'none'
 } = {}) {
   const omit = new Set(options.omit ?? [])
   const warns: string[] = []
   const listeners = new Map<string, ((...args: unknown[]) => unknown)[]>()
   const registered: { name: string }[] = []
   const sections: { name: string; text: unknown }[] = []
-  const childCalls: SubagentStartLike[] = []
+  const childCalls: SubagentActivationSpec[] = []
+  const childRestrictions: { allow?: readonly string[]; deny?: readonly string[] }[] = []
+  const childSections: { name: string; order: number; text: string; interpolate?: boolean }[] = []
   const disposers: (() => void)[] = []
   let refused = false
 
@@ -104,14 +113,39 @@ function makeCtx(options: {
       }
       if (key === 'subagents') {
         if (omit.has('subagents')) return undefined
-        if (options.subagentsStyle === 'activation-only') {
-          return {
-            startActivation: async () => { throw new Error('startActivation must not be used for consolidation') },
-          }
-        }
+        if (options.subagentsStyle === 'none') return {}
         return {
-          start: async (_name: string, request: SubagentStartLike): Promise<SubagentRunLike> => {
+          startActivation: async (request: SubagentActivationSpec): Promise<SubagentRunLike> => {
             childCalls.push(request)
+            const childId = typeof request.childId === 'string' ? request.childId : 'child-auto'
+            // The real DSH 0.3 agent factory emits the serial `agent/created`
+            // event before startActivation resolves; emulate it with a child
+            // scoped context exposing the two narrowing services.
+            const childCtx = {
+              get(service: string) {
+                if (service === 'tools') {
+                  return {
+                    restrict: (filter: { allow?: readonly string[]; deny?: readonly string[] }) => {
+                      childRestrictions.push(filter)
+                      return () => {}
+                    },
+                  }
+                }
+                if (service === 'systemPrompt') {
+                  return {
+                    getSectionOrder: () => 0,
+                    section: (definition: { name: string; order: number; text: string; interpolate?: boolean }) => {
+                      childSections.push(definition)
+                      return () => {}
+                    },
+                  }
+                }
+                return undefined
+              },
+            }
+            for (const listener of listeners.get('agent/created') ?? []) {
+              await listener({ agent: { id: childId, ctx: childCtx }, source: 'startup' })
+            }
             return options.onChild?.(request) ?? {
               result: Promise.resolve({ stopReason: 'completed', structured: { summary: 'no change', changed: false } }),
               dispose: () => {},
@@ -124,7 +158,17 @@ function makeCtx(options: {
         return {
           // eslint-disable-next-line require-yield
           async *stream() {
-            yield { delta: { content: options.llmReply ?? '{"actions":[]}' } }
+            const reply = options.llmReply ?? '{"actions":[]}'
+            if (options.llmStyle === 'legacy') {
+              yield { delta: { content: reply } }
+              return
+            }
+            const cut = Math.max(1, Math.floor(reply.length / 2))
+            yield { type: 'text-delta', index: 0, text: reply.slice(0, cut) }
+            yield { type: 'text-delta', index: 0, text: reply.slice(cut) }
+            // A complete block after the deltas must not be appended twice.
+            yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
+            yield { type: 'finish', reason: 'stop' }
           },
         }
       }
@@ -151,6 +195,8 @@ function makeCtx(options: {
     registered,
     sections,
     childCalls,
+    childRestrictions,
+    childSections,
     disposers,
     warns,
     setRefused(value: boolean) { refused = value },
@@ -249,7 +295,7 @@ test('the prompt section reflects memory written after the section was registere
   } finally { started.restore(); started.dispose(); handle.cleanup() }
 })
 
-test('a closed turn with a durable signal starts a narrowed child agent', async () => {
+test('a closed turn with a durable signal starts a narrowed DSH 0.3 child agent', async () => {
   const handle = makeCtx()
   const started = await start(handle)
   try {
@@ -261,12 +307,33 @@ test('a closed turn with a durable signal starts a narrowed child agent', async 
 
     assert.equal(handle.childCalls.length, 1, 'one child should have been started')
     const request = handle.childCalls[0]!
-    assert.deepEqual(request.toolFilter, { allow: [...MEMORY_TOOL_NAMES] },
-      'the child must be narrowed to the memory tools')
+    assert.equal(request.provider, 'spawn', 'DSH 0.3 in-process spawn registers under the provider name spawn')
+    assert.equal(request.delivery, 'caller', 'the result returns to the plugin without a notice in the user conversation')
+    assert.equal(typeof request.childId, 'string', 'the plugin reserves the child id so it can identify and narrow it')
+    assert.deepEqual(handle.childRestrictions, [{ allow: [...MEMORY_TOOL_NAMES] }],
+      'the serial agent/created hook must restrict inherited tools to the memory tools')
+    assert.equal(handle.childSections.length, 1)
+    assert.equal(handle.childSections[0]!.name, PERSONA_PREFIX_SECTION)
+    assert.equal(handle.childSections[0]!.text, CONSOLIDATOR_PERSONA)
     const promptText = (request.prompt as { text: string }[])[0]!.text
     assert.match(promptText, /Current memory/)
     assert.match(promptText, /记住我们的构建用 tsc/,
       'the child must receive the turn that triggered consolidation')
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('a running status transition does not trigger consolidation', async () => {
+  const handle = makeCtx()
+  const started = await start(handle)
+  try {
+    handle.emitSession('session-1', userEvent('记住我们的构建用 tsc', 1))
+    handle.emitSession('session-1', assistantEvent('好。', 2))
+    handle.emitStatus('session-1', 'running')
+    await settle()
+    assert.equal(handle.childCalls.length, 0, 'DSH 0.3 emits agent/status for running too; only idle closes a turn')
+    handle.emitStatus('session-1', 'idle')
+    await settle()
+    assert.equal(handle.childCalls.length, 1)
   } finally { started.restore(); started.dispose(); handle.cleanup() }
 })
 
@@ -327,8 +394,8 @@ test('without a subagent provider the turn still consolidates, via the fallback 
   } finally { started.restore(); started.dispose(); handle.cleanup() }
 })
 
-test('a host whose subagent service cannot narrow (0.2.2 activation-only) consolidates via the fallback', async () => {
-  const handle = makeCtx({ subagentsStyle: 'activation-only', llmReply: '{"actions":[{"op":"add","tier":"project","text":"the build uses tsc"}]}' })
+test('a host whose subagent service exposes no start entry point consolidates via the fallback', async () => {
+  const handle = makeCtx({ subagentsStyle: 'none', llmReply: '{"actions":[{"op":"add","tier":"project","text":"the build uses tsc"}]}' })
   const started = await start(handle)
   try {
     handle.emitSession('session-1', routeEvent('deepseek-official', 'deepseek-flash'))
@@ -337,12 +404,29 @@ test('a host whose subagent service cannot narrow (0.2.2 activation-only) consol
     handle.emitStatus('session-1')
     await settle()
 
-    assert.equal(handle.childCalls.length, 0, 'an activation-only host cannot run a narrowed child')
-    assert.ok(handle.warns.some(message => message.includes('cannot narrow')),
+    assert.equal(handle.childCalls.length, 0, 'a host with no start entry point cannot run a narrowed child')
+    assert.ok(handle.warns.some(message => message.includes('no subagent start entry point')),
       'the plugin must say once at load that the child path is unavailable')
     const rendered = handle.renderSection()
     assert.match(rendered, /the build uses tsc/,
-      'the direct model path must still consolidate memory')
+      'the direct model path (streaming DSH 0.3 text-delta chunks) must still consolidate memory')
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('the direct fallback still reads the legacy DSH 0.2 stream chunk shape', async () => {
+  const handle = makeCtx({
+    omit: ['subagents'],
+    llmStyle: 'legacy',
+    llmReply: '{"actions":[{"op":"add","tier":"project","text":"the build uses tsc"}]}',
+  })
+  const started = await start(handle)
+  try {
+    handle.emitSession('session-1', routeEvent('deepseek-official', 'deepseek-flash'))
+    handle.emitSession('session-1', userEvent('记住我们的构建用 tsc', 1))
+    handle.emitSession('session-1', assistantEvent('好。', 2))
+    handle.emitStatus('session-1')
+    await settle()
+    assert.match(handle.renderSection(), /the build uses tsc/)
   } finally { started.restore(); started.dispose(); handle.cleanup() }
 })
 

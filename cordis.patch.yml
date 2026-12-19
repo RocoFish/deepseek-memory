@@ -24,7 +24,7 @@
         minTurnsBetweenRuns: 1
         # Registered subagent provider the consolidator child runs on. A provider
         # NAME, not a model route — different namespace.
-        consolidationSubagentProvider: in-process
+        consolidationSubagentProvider: spawn
         # Keep the previous revision of each store, so a bad consolidation can be
         # rolled back by hand.
         keepHistory: true

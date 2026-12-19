@@ -23,7 +23,7 @@ export function configFixture(overrides: Partial<MemoryConfig> = {}): MemoryConf
     consolidation: 'gated',
     minTurnsBetweenRuns: 1,
     keepHistory: true,
-    consolidationSubagentProvider: 'in-process',
+    consolidationSubagentProvider: 'spawn',
     consolidationRouteProvider: undefined,
     consolidationRouteModel: undefined,
     consolidationTimeoutMs: 5_000,
