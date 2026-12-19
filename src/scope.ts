@@ -44,6 +44,11 @@ const CONFIDENCE_PRECEDENCE: Readonly<Record<MemoryEntry['confidence'], number>>
   low: 3,
 }
 
+/** Unambiguous identity of one (subject, key) group. */
+export function groupKey(subject: string, key: string): string {
+  return JSON.stringify([subject.trim().toLowerCase(), key.trim().toLowerCase()])
+}
+
 /** The subjects a session is about; gates which `personal-topic` cards are readable. */
 export interface ResolutionContext {
   /** Subjects in play, e.g. ['deepseek-memory', 'math-modeling']. Matched case-insensitively. */
@@ -117,13 +122,14 @@ function pickWinner(candidates: readonly MemoryEntry[]): { winner: MemoryEntry; 
         continue
       }
       if (confidenceDelta > 0) continue
-      if (candidate.updatedAt > winner.updatedAt) winner = candidate
+      if (candidate.updatedAt > winner.updatedAt
+        || (candidate.updatedAt === winner.updatedAt && candidate.id < winner.id)) winner = candidate
     }
     return winner
   }
   const winner = select(candidates)
-  // A single-card group has no runner-up; the layer above treats its decidedBy
-  // as undefined ("one card, nothing competed").
+  // A single-card group has no runner-up; the view suppresses decidedBy when
+  // there is no shadowed card.
   if (candidates.length < 2) return { winner, decidedBy: 'recency' }
   const runnerUp = select(candidates.filter(candidate => candidate.id !== winner.id))
   let decidedBy: 'scope' | 'confidence' | 'recency' = 'recency'
@@ -167,11 +173,9 @@ export function resolveEffective(entries: readonly MemoryEntry[], context: Resol
 
   const byGroup = new Map<string, MemoryEntry[]>()
   for (const entry of candidates) {
-    // The \u0001 separator cannot appear in a normalized label, so two distinct
-    // (subject, key) pairs can never collide onto one group key.
-    const groupKey = `${entry.subject.trim().toLowerCase()}\u0001${entry.key.trim().toLowerCase()}`
-    const bucket = byGroup.get(groupKey)
-    if (bucket === undefined) byGroup.set(groupKey, [entry])
+    const key = groupKey(entry.subject, entry.key)
+    const bucket = byGroup.get(key)
+    if (bucket === undefined) byGroup.set(key, [entry])
     else bucket.push(entry)
   }
 

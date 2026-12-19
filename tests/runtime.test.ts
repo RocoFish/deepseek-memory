@@ -35,7 +35,7 @@ function sandbox(overrides: Partial<MemoryConfig> = {}): { root: string; home: s
   }
 }
 
-test('a fresh runtime starts empty with both tiers enabled, project first', () => {
+test('a fresh runtime starts empty with both tiers enabled, project first', async () => {
   const box = sandbox()
   try {
     assert.deepEqual(box.runtime.enabledTiers(), ['project', 'user'])
@@ -45,11 +45,11 @@ test('a fresh runtime starts empty with both tiers enabled, project first', () =
   } finally { box.cleanup() }
 })
 
-test('a commit writes the store and a second runtime reads it back', () => {
+test('a commit writes the store and a second runtime reads it back', async () => {
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'the build uses tsdown', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
 
     const file = join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE)
     assert.ok(existsSync(file), 'the store file must exist after a commit')
@@ -64,14 +64,14 @@ test('a commit writes the store and a second runtime reads it back', () => {
   } finally { box.cleanup() }
 })
 
-test('a commit keeps the previous revision recoverable', () => {
+test('a commit keeps the previous revision recoverable', async () => {
   const box = sandbox()
   try {
     const file = join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE)
     box.runtime.store('project').add({ text: 'first revision of the fact', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     box.runtime.store('project').add({ text: 'second revision of the fact', origin: 'user', now: 2 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
 
     const historyDir = join(box.cwd, PROJECT_MEMORY_DIR, 'history')
     const backups = readdirSync(historyDir)
@@ -83,13 +83,13 @@ test('a commit keeps the previous revision recoverable', () => {
   } finally { box.cleanup() }
 })
 
-test('committed memory files and directories are private to the current user', { skip: process.platform === 'win32' }, () => {
+test('committed memory files and directories are private to the current user', { skip: process.platform === 'win32' }, async () => {
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'first private revision', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     box.runtime.store('project').add({ text: 'second private revision', origin: 'user', now: 2 })
-    const result = box.runtime.commit('project')
+    const result = await box.runtime.commit('project')
 
     const tierDir = join(box.cwd, PROJECT_MEMORY_DIR)
     const historyDir = join(tierDir, 'history')
@@ -102,19 +102,19 @@ test('committed memory files and directories are private to the current user', {
   } finally { box.cleanup() }
 })
 
-test('history can be turned off without breaking the commit', () => {
+test('history can be turned off without breaking the commit', async () => {
   const box = sandbox({ keepHistory: false })
   try {
     box.runtime.store('project').add({ text: 'a fact with no history kept', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     box.runtime.store('project').add({ text: 'another fact with no history', origin: 'user', now: 2 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     assert.equal(existsSync(join(box.cwd, PROJECT_MEMORY_DIR, 'history')), false)
     assert.equal(JSON.parse(readFileSync(join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE), 'utf8')).entries.length, 2)
   } finally { box.cleanup() }
 })
 
-test('a history symlink cannot redirect backups or pruning outside the tier', () => {
+test('a history symlink cannot redirect backups or pruning outside the tier', async () => {
   const box = sandbox()
   try {
     const outside = join(box.root, 'outside-history')
@@ -130,9 +130,9 @@ test('a history symlink cannot redirect backups or pruning outside the tier', ()
     // The first commit creates the store without a previous revision to back up;
     // the second reaches the history path and must refuse the symlink.
     box.runtime.store('project').add({ text: 'first revision', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     box.runtime.store('project').add({ text: 'second revision', origin: 'user', now: 2 })
-    const result = box.runtime.commit('project')
+    const result = await box.runtime.commit('project')
     assert.ok(result)
 
     assert.equal(result.historyPath, undefined, 'no backup may be written through the symlink')
@@ -141,13 +141,13 @@ test('a history symlink cannot redirect backups or pruning outside the tier', ()
   } finally { box.cleanup() }
 })
 
-test('the two tiers write to different files and never share entries', () => {
+test('the two tiers write to different files and never share entries', async () => {
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'a project convention worth keeping', origin: 'user', now: 1 })
     box.runtime.store('user').add({ text: 'a personal preference worth keeping', origin: 'user', now: 1 })
-    box.runtime.commit('project')
-    box.runtime.commit('user')
+    await box.runtime.commit('project')
+    await box.runtime.commit('user')
 
     assert.ok(existsSync(join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE)))
     assert.ok(existsSync(join(box.home, USER_MEMORY_DIR, STORE_FILE)))
@@ -161,7 +161,7 @@ test('the two tiers write to different files and never share entries', () => {
   } finally { box.cleanup() }
 })
 
-test('a tier can be disabled by configuration', () => {
+test('a tier can be disabled by configuration', async () => {
   const box = sandbox({ user: false })
   try {
     assert.deepEqual(box.runtime.enabledTiers(), ['project'])
@@ -174,11 +174,11 @@ test('a tier can be disabled by configuration', () => {
   } finally { box.cleanup() }
 })
 
-test('refresh re-reads an externally edited file', () => {
+test('refresh re-reads an externally edited file', async () => {
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'a fact from the plugin', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     const file = join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE)
 
     // A user hand-edits the file, which is the whole point of keeping it plain.
@@ -192,12 +192,12 @@ test('refresh re-reads an externally edited file', () => {
   } finally { box.cleanup() }
 })
 
-test('an unparseable store reports a typed error instead of crashing', () => {
+test('an unparseable store reports a typed error instead of crashing', async () => {
   const box = sandbox()
   try {
     const dir = join(box.cwd, PROJECT_MEMORY_DIR)
     box.runtime.store('project').add({ text: 'seed the directory', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     writeFileSync(join(dir, STORE_FILE), '{ not json')
     box.runtime.refresh()
 
@@ -211,7 +211,7 @@ test('an unparseable store reports a typed error instead of crashing', () => {
   } finally { box.cleanup() }
 })
 
-test('a project directory that changes under the runtime is re-resolved, not cached', () => {
+test('a project directory that changes under the runtime is re-resolved, not cached', async () => {
   // The project directory arrives from the session's own record, which is not
   // known when the plugin is applied — and a host can move to another project
   // without restarting the plugin. If the runtime kept the first location, project
@@ -235,7 +235,7 @@ test('a project directory that changes under the runtime is re-resolved, not cac
     )
 
     runtime.store('project').add({ text: 'belongs to project one', origin: 'user', now: 1 })
-    runtime.commit('project')
+    await runtime.commit('project')
 
     // The host moves to another project.
     current = second
@@ -271,7 +271,7 @@ test('memory_status re-reads from disk, so it can explain a store that changed u
 
     // Seed through the plugin so the file and the cache agree.
     box.runtime.store('project').add({ text: 'a fact from the plugin', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     assert.match(String(await tool.execute({}, {})), /project: 1 entries/)
 
     // Now the file changes without the plugin's knowledge.
@@ -293,7 +293,7 @@ test('memory_status re-reads from disk, so it can explain a store that changed u
   } finally { box.cleanup() }
 })
 
-test('a commit refuses to persist a store the runtime no longer owns', () => {
+test('a commit refuses to persist a store the runtime no longer owns', async () => {
   const box = sandbox()
   try {
     const stale = box.runtime.store('project')
@@ -302,7 +302,7 @@ test('a commit refuses to persist a store the runtime no longer owns', () => {
     // A refresh drops the cache; the stale object is no longer the runtime's.
     box.runtime.refresh()
 
-    assert.throws(
+    await assert.rejects(
       () => box.runtime.commit('project', stale),
       (error: unknown) => error instanceof Error && 'code' in error && (error as { code: string }).code === 'MEMORY_STORE_STALE',
     )
@@ -312,11 +312,11 @@ test('a commit refuses to persist a store the runtime no longer owns', () => {
   } finally { box.cleanup() }
 })
 
-test('a commit refuses to overwrite entries committed by another process', () => {
+test('a commit refuses to overwrite entries committed by another process', async () => {
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'fact from this session', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     const file = join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE)
 
     // Another process loads the file, adds its own entry, and commits, bumping
@@ -329,7 +329,7 @@ test('a commit refuses to overwrite entries committed by another process', () =>
 
     const local = box.runtime.store('project')
     local.add({ text: 'a later local fact', origin: 'user', now: 2 })
-    assert.throws(
+    await assert.rejects(
       () => box.runtime.commit('project', local),
       (error: unknown) => error instanceof Error && 'code' in error && (error as { code: string }).code === 'MEMORY_STORE_CONFLICT',
     )
@@ -345,21 +345,21 @@ test('a commit refuses to overwrite entries committed by another process', () =>
   } finally { box.cleanup() }
 })
 
-test('sequential commits in one process never trip the conflict guard', () => {
+test('sequential commits in one process never trip the conflict guard', async () => {
   const box = sandbox()
   try {
     const store = box.runtime.store('project')
     store.add({ text: 'first', origin: 'user', now: 1 })
-    box.runtime.commit('project', store)
+    await box.runtime.commit('project', store)
     store.add({ text: 'second', origin: 'user', now: 2 })
-    box.runtime.commit('project', store)
+    await box.runtime.commit('project', store)
 
     const reopened = new MemoryRuntime(config, box.home, box.cwd, () => 1000)
     assert.equal(reopened.store('project').size, 2)
   } finally { box.cleanup() }
 })
 
-test('history is pruned to a bounded count and size', () => {
+test('history is pruned to a bounded count and size', async () => {
   // More commits than the fixture's default tier cap, so the tier ceiling is
   // raised for this test and the history ceiling stays the thing under test.
   // A mutable clock gives every backup its own timestamped name.
@@ -369,12 +369,12 @@ test('history is pruned to a bounded count and size', () => {
     const runtime = new MemoryRuntime({ ...config, maxEntries: 50 }, box.home, box.cwd, () => clock)
     const store = runtime.store('project')
     store.add({ text: 'the rotating fact', origin: 'user', now: clock })
-    runtime.commit('project', store)
+    await runtime.commit('project', store)
     const id = store.entries()[0]!.id
     for (let i = 0; i < 25; i += 1) {
       clock += 1_000
       store.update({ id, text: `the rotating fact v${i}`, origin: 'user', now: clock })
-      runtime.commit('project', store)
+      await runtime.commit('project', store)
     }
     const historyDir = join(box.cwd, PROJECT_MEMORY_DIR, 'history')
     assert.ok(exaddirSafe(historyDir).length <= MAX_HISTORY_FILES, 'history must be pruned to the file cap')
@@ -382,12 +382,12 @@ test('history is pruned to a bounded count and size', () => {
   } finally { box.cleanup() }
 })
 
-test('a stale lock left by a crashed process is reclaimed, a live one is not', () => {
+test('a stale lock left by a crashed process is reclaimed, a live one is not', async () => {
   const box = sandbox()
   try {
     const store = box.runtime.store('project')
     store.add({ text: 'fact before the crash', origin: 'user', now: 1 })
-    box.runtime.commit('project', store)
+    await box.runtime.commit('project', store)
 
     // A lock whose mtime is far in the past belongs to a dead writer.
     const staleLock = join(box.cwd, PROJECT_MEMORY_DIR, LOCK_FILE)
@@ -395,15 +395,15 @@ test('a stale lock left by a crashed process is reclaimed, a live one is not', (
     const past = new Date(Date.now() - 60_000)
     utimesSync(staleLock, past, past)
     store.add({ text: 'fact after the crash', origin: 'user', now: 2 })
-    box.runtime.commit('project', store)
+    await box.runtime.commit('project', store)
     assert.equal(JSON.parse(readFileSync(join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE), 'utf8')).entries.length, 2)
 
-    // A fresh lock blocks the commit until the wait budget runs out.
-    writeFileSync(staleLock, '999999\n')
-    assert.throws(
-      () => {
+    // A live owner's lock blocks the commit until the wait budget runs out.
+    writeFileSync(staleLock, JSON.stringify({ pid: process.pid, token: 'other', createdAt: Date.now() }))
+    await assert.rejects(
+      async () => {
         store.add({ text: 'one fact too far', origin: 'user', now: 3 })
-        box.runtime.commit('project', store)
+        await box.runtime.commit('project', store)
       },
       (error: unknown) => error instanceof Error && 'code' in error && (error as { code: string }).code === 'MEMORY_STORE_LOCKED',
     )
@@ -411,7 +411,7 @@ test('a stale lock left by a crashed process is reclaimed, a live one is not', (
   } finally { box.cleanup() }
 })
 
-test('the per-run mutation budget gates writes only while armed', () => {
+test('the per-run mutation budget gates writes only while armed', async () => {
   const box = sandbox()
   try {
     box.runtime.gateMutation()
@@ -433,3 +433,67 @@ function exaddirSafe(dir: string): string[] {
     return []
   }
 }
+
+test('lock waiting yields to the host event loop instead of blocking with Atomics.wait', async () => {
+  const box = sandbox()
+  try {
+    box.runtime.store('project').add({ text: 'a fact to commit later', origin: 'user', now: 1 })
+    await box.runtime.commit('project')
+    const lockPath = join(box.cwd, PROJECT_MEMORY_DIR, LOCK_FILE)
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'held-by-another-caller', createdAt: Date.now() }))
+    let ticks = 0
+    const timer = setInterval(() => { ticks += 1 }, 50)
+    try {
+      await assert.rejects(
+        () => box.runtime.commit('project'),
+        (error: unknown) => error instanceof Error && 'code' in error && (error as { code: string }).code === 'MEMORY_STORE_LOCKED',
+      )
+    } finally {
+      clearInterval(timer)
+      rmSync(lockPath, { force: true })
+    }
+    assert.ok(ticks >= 10, `the event loop must keep ticking during lock wait (ticks=${ticks})`)
+  } finally { box.cleanup() }
+})
+
+test('a dead lock owner is reclaimed while a live owner is respected', async () => {
+  const box = sandbox()
+  try {
+    box.runtime.store('project').add({ text: 'first revision', origin: 'user', now: 1 })
+    await box.runtime.commit('project')
+    const lockPath = join(box.cwd, PROJECT_MEMORY_DIR, LOCK_FILE)
+    // A dead process id must be reclaimed even when the lock was just written.
+    writeFileSync(lockPath, JSON.stringify({ pid: 99_999_999, token: 'dead-owner', createdAt: Date.now() }))
+    box.runtime.store('project').add({ text: 'second revision', origin: 'user', now: 2 })
+    await box.runtime.commit('project')
+    const onDisk = JSON.parse(readFileSync(join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE), 'utf8'))
+    assert.equal(onDisk.entries.length, 2)
+    assert.equal(existsSync(lockPath), false, 'reclaimed lock is released after the commit')
+  } finally { box.cleanup() }
+})
+
+test('two project directories stay isolated without invalidating each other', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'memory-scope-'))
+  const home = join(root, 'home')
+  const one = join(root, 'project-one')
+  const two = join(root, 'project-two')
+  const runtime = new MemoryRuntime(configFixture(), home, undefined, () => 1000)
+  try {
+    assert.deepEqual(runtime.enabledTiers(one), ['project', 'user'])
+    const oneStore = runtime.store('project', one)
+    oneStore.add({ text: 'project one convention', origin: 'user', now: 1 })
+    await runtime.commit('project', oneStore, one)
+
+    // Session two writes to its own tree; session one's cached store remains valid
+    // (no MEMORY_STORE_STALE from switching projects).
+    const twoStore = runtime.store('project', two)
+    assert.equal(twoStore.size, 0)
+    twoStore.add({ text: 'project two convention', origin: 'user', now: 2 })
+    await runtime.commit('project', twoStore, two)
+
+    assert.equal(runtime.store('project', one).size, 1)
+    oneStore.add({ text: 'project one second fact', origin: 'user', now: 3 })
+    await runtime.commit('project', oneStore, one)
+    assert.equal(runtime.store('project', two).entries()[0]?.text, 'project two convention')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})

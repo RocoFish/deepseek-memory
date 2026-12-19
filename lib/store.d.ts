@@ -1,25 +1,3 @@
-/**
- * The memory store: two tiers of small, explicit, plain-text facts.
- *
- * Design stance, taken from how frontier assistants actually do this (Kimi's
- * Memory Space is the reference): memory is deliberately **small and curated**,
- * not a transcript index. The bound is what makes retrieval unnecessary — if the
- * whole store fits in a system-prompt section, there is no ranking problem, no
- * embedding service, and no stale-snapshot problem.
- *
- * Two tiers:
- * - `user` — who the person is: stable preferences, working style, standing
- *   instructions. Lives in `$DSH_HOME/memory/`.
- * - `project` — conventions and decisions that belong to one directory tree.
- *   Lives in `<cwd>/.dsh-memory/`, so it can be committed and shared.
- *
- * The stored file is the source of truth and stays human-readable and
- * hand-editable. Every mutation is atomic (write-then-rename) and keeps the
- * previous revision in `history/`, because a memory store that can be corrupted
- * by an interrupted write is worse than no memory at all.
- *
- * @module deepseek-memory/store
- */
 /** Hard ceiling on entry count per tier. Small on purpose; see the module doc. */
 export declare const DEFAULT_MAX_ENTRIES = 50;
 /** Hard ceiling on one entry's length, in Unicode code points. */
@@ -175,8 +153,12 @@ export declare class MemoryStore {
     markPersisted(): void;
     /** When this store was last mutated, epoch milliseconds, or 0 for a fresh store. */
     get updatedAt(): number;
-    /** Number of live entries. */
+    /** Number of stored entries, including superseded and archived cards. */
     get size(): number;
+    /** Number of live (active or disputed) entries, the count the entry cap binds. */
+    get liveCount(): number;
+    /** Live cards above the configured ceiling; non-zero only in recovery mode. */
+    get liveOverflow(): number;
     /** A detached copy of every entry, newest update first. */
     entries(): MemoryEntry[];
     /**
@@ -192,7 +174,9 @@ export declare class MemoryStore {
      * @param raw - parsed JSON, however malformed.
      * @param source - where it came from, for diagnostics.
      */
-    load(raw: unknown, source: string): void;
+    load(raw: unknown, source: string, options?: {
+        allowLiveOverflow?: boolean;
+    }): void;
     /** The value to serialize. */
     toFile(now: number): StoreFile;
     /**
@@ -230,6 +214,8 @@ export declare class MemoryStore {
         id: string;
         text?: string;
         tags?: readonly string[];
+        subject?: string;
+        key?: string;
         origin: MemoryEntry['origin'];
         now: number;
     }): MemoryEntry;

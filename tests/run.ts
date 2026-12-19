@@ -12,6 +12,7 @@
 import { run } from 'node:test'
 import { spec } from 'node:test/reporters'
 
+import './config.test.ts'
 import './store.test.ts'
 import './scope.test.ts'
 import './arbitrate.test.ts'

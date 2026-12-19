@@ -108,11 +108,15 @@ export declare function assembleBundle(meta: {
     files: BundleFile[];
     redaction: RedactionReport;
 };
+/** Check that a target directory is a real (possibly not-yet-created) path inside root with no symlink components. */
+export declare function assertExportTarget(dir: string, root: string, requireEmpty: boolean): void;
 /** Write a Markdown or JSONL export (flat directory) plus the ZIP next to it when asked. */
 export declare function writeBundle(dir: string, bundle: {
     files: BundleFile[];
     redaction: RedactionReport;
-}, zip: boolean, now?: number): {
+}, zip: boolean, now?: number, options?: {
+    root?: string;
+}): {
     dir: string;
     zipPath?: string;
 };
@@ -121,7 +125,7 @@ export declare function writeBundle(dir: string, bundle: {
  * present, every SHA-256 matching. Returns located problems, not a boolean,
  * because "a card is missing" only helps if you know which one.
  */
-export declare function verifyExport(dir: string): {
+export declare function verifyExport(dir: string, root?: string): {
     ok: boolean;
     missing: string[];
     mismatched: string[];

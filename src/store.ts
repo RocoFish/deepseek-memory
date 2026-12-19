@@ -20,6 +20,7 @@
  *
  * @module deepseek-memory/store
  */
+import { createHash } from 'node:crypto'
 
 /** Hard ceiling on entry count per tier. Small on purpose; see the module doc. */
 export const DEFAULT_MAX_ENTRIES = 50
@@ -164,12 +165,13 @@ function normalizeScope(value: unknown, fallback: MemoryScope): MemoryScope {
     : fallback
 }
 
-/** Normalize a subject/key string: trim, non-empty, bounded. */
+/** Normalize a subject/key string: strip control characters, trim, and bound by code point. */
 function normalizeLabel(value: unknown, fallback: string): string {
   if (typeof value !== 'string') return fallback
-  const trimmed = value.trim()
+  const trimmed = value.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim()
   if (trimmed === '') return fallback
-  return codePointLength(trimmed) > MAX_TAG_CHARS ? trimmed.slice(0, MAX_TAG_CHARS) : trimmed
+  const characters = [...trimmed]
+  return characters.length > MAX_TAG_CHARS ? characters.slice(0, MAX_TAG_CHARS).join('') : trimmed
 }
 
 /** Normalize one status value. */
@@ -259,14 +261,9 @@ function validateTags(tags: readonly string[], source: string): string[] {
   return cleaned
 }
 
-/** FNV-1a over code points; stable, dependency-free, and good enough for ids. */
+/** Stable 64-bit id hash; old 8-hex ids remain readable and are deduplicated by text. */
 function hashText(value: string): string {
-  let hash = 0x811c9dc5
-  for (const character of value) {
-    hash ^= character.codePointAt(0) ?? 0
-    hash = Math.imul(hash, 0x01000193) >>> 0
-  }
-  return hash.toString(16).padStart(8, '0')
+  return createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 16)
 }
 
 /**
@@ -279,6 +276,11 @@ function hashText(value: string): string {
  */
 export function entryId(text: string): string {
   return `m${hashText(normalizeEntryText(text).toLowerCase())}`
+}
+
+/** Whether one stored entry already carries this normalized fact. */
+function sameFact(entry: MemoryEntry, text: string, id: string): boolean {
+  return entry.id === id || entry.text.trim().toLowerCase() === text.trim().toLowerCase()
 }
 
 /** One in-memory view of a store file, with the invariants enforced in code. */
@@ -341,9 +343,19 @@ export class MemoryStore {
     return this.#updatedAt
   }
 
-  /** Number of live entries. */
+  /** Number of stored entries, including superseded and archived cards. */
   get size(): number {
     return this.#entries.length
+  }
+
+  /** Number of live (active or disputed) entries, the count the entry cap binds. */
+  get liveCount(): number {
+    return this.#entries.filter(entry => entry.status === 'active' || entry.status === 'disputed').length
+  }
+
+  /** Live cards above the configured ceiling; non-zero only in recovery mode. */
+  get liveOverflow(): number {
+    return Math.max(0, this.liveCount - this.#limits.maxEntries)
   }
 
   /** A detached copy of every entry, newest update first. */
@@ -364,7 +376,7 @@ export class MemoryStore {
    * @param raw - parsed JSON, however malformed.
    * @param source - where it came from, for diagnostics.
    */
-  load(raw: unknown, source: string): void {
+  load(raw: unknown, source: string, options: { allowLiveOverflow?: boolean } = {}): void {
     if (raw === null || typeof raw !== 'object') {
       throw new MemoryError(`memory store at ${source} is not an object`, 'MEMORY_STORE_MALFORMED')
     }
@@ -435,10 +447,10 @@ export class MemoryStore {
     // The entry cap binds live cards only: superseded and archived cards are
     // kept for replay and must not crowd out facts that are actually in force.
     const liveCount = loaded.filter(entry => entry.status === 'active' || entry.status === 'disputed').length
-    if (liveCount > this.#limits.maxEntries) {
+    if (liveCount > this.#limits.maxEntries && options.allowLiveOverflow !== true) {
       throw new MemoryError(
         `memory store at ${source} holds ${liveCount} live entries, above the configured maximum of ${this.#limits.maxEntries}. Remove some entries in the file and try again.`,
-        'MEMORY_STORE_MALFORMED',
+        'MEMORY_STORE_OVER_CAPACITY',
       )
     }
     this.#entries = loaded
@@ -501,8 +513,16 @@ export class MemoryStore {
     supersedes?: readonly string[]
   }): { entry: MemoryEntry; created: boolean } {
     const text = this.#validateText(input.text)
-    const existing = this.#entries.find(entry => entry.id === entryId(text))
+    const id = entryId(text)
+    const existing = this.#entries.find(entry => sameFact(entry, text, id))
     if (existing !== undefined) return { entry: existing, created: false }
+    const idCollision = this.#entries.find(entry => entry.id === id)
+    if (idCollision !== undefined) {
+      throw new MemoryError(
+        `the generated id ${id} already belongs to another entry; rewrite that entry or rephrase this one.`,
+        'MEMORY_ENTRY_DUPLICATE',
+      )
+    }
 
     const scope = input.scope ?? (this.tier === 'project' ? 'project' : 'personal-global')
     if (!TIER_SCOPES[this.tier].includes(scope)) {
@@ -515,8 +535,7 @@ export class MemoryStore {
     // The cap binds live cards (active + disputed) only: superseded and
     // archived cards stay on disk for replay and must not crowd out facts in
     // force. `size` still reports every stored card.
-    const liveCount = this.#entries.filter(entry => entry.status === 'active' || entry.status === 'disputed').length
-    if (liveCount >= this.#limits.maxEntries) {
+    if (this.liveCount >= this.#limits.maxEntries) {
       throw new MemoryError(
         `this memory tier already holds its maximum of ${this.#limits.maxEntries} entries (counting live cards only; superseded and archived cards do not consume the budget). `
         + 'Replace an existing entry with memory_update, remove a stale one with memory_delete, '
@@ -525,7 +544,6 @@ export class MemoryStore {
       )
     }
 
-    const id = entryId(text)
     const entry: MemoryEntry = {
       id,
       scope,
@@ -552,7 +570,15 @@ export class MemoryStore {
    * Replace one entry's text and tags, keeping its identity and creation time.
    * @throws {MemoryError} when the id is unknown or the replacement is invalid.
    */
-  update(input: { id: string; text?: string; tags?: readonly string[]; origin: MemoryEntry['origin']; now: number }): MemoryEntry {
+  update(input: {
+    id: string
+    text?: string
+    tags?: readonly string[]
+    subject?: string
+    key?: string
+    origin: MemoryEntry['origin']
+    now: number
+  }): MemoryEntry {
     const index = this.#entries.findIndex(entry => entry.id === input.id)
     if (index === -1) {
       throw new MemoryError(
@@ -564,7 +590,9 @@ export class MemoryStore {
     const text = input.text === undefined ? current.text : this.#validateText(input.text)
     // A rewrite that lands on a different entry's text would silently merge two
     // facts into a duplicate pair, so it is refused as a targeting mistake.
-    const collision = this.#entries.find(entry => entry.id === entryId(text) && entry.id !== current.id)
+    const candidateId = entryId(text)
+    const collision = this.#entries.find((entry, position) =>
+      position !== index && sameFact(entry, text, candidateId))
     if (collision !== undefined) {
       throw new MemoryError(
         `that text is already stored as entry ${collision.id}; rewrite it there instead of duplicating it here`,
@@ -574,6 +602,8 @@ export class MemoryStore {
     const updated: MemoryEntry = {
       ...current,
       text,
+      subject: input.subject === undefined ? current.subject : normalizeLabel(input.subject, current.subject),
+      key: input.key === undefined ? current.key : normalizeLabel(input.key, current.key),
       tags: input.tags === undefined ? current.tags : validateTags(input.tags, 'the updated memory entry'),
       updatedAt: input.now,
       origin: input.origin,
@@ -637,10 +667,19 @@ export class MemoryStore {
         'MEMORY_SCOPE_VIOLATION',
       )
     }
+    const nextStatus = input.status ?? current.status
+    const wasLive = current.status === 'active' || current.status === 'disputed'
+    const willBeLive = nextStatus === 'active' || nextStatus === 'disputed'
+    if (willBeLive && !wasLive && this.liveCount >= this.#limits.maxEntries) {
+      throw new MemoryError(
+        `this memory tier already holds its maximum of ${this.#limits.maxEntries} live entries; archive or delete another card before restoring this one to active.`,
+        'MEMORY_STORE_FULL',
+      )
+    }
     const adjudicated: MemoryEntry = {
       ...current,
       scope,
-      status: input.status ?? current.status,
+      status: nextStatus,
       confidence: input.confidence ?? current.confidence,
       supersedes: input.supersedes ?? current.supersedes,
       updatedAt: input.now,
@@ -664,8 +703,17 @@ export class MemoryStore {
    */
   upsertRestored(entry: MemoryEntry): void {
     const index = this.#entries.findIndex(existing => existing.id === entry.id)
-    if (index === -1) this.#entries.push(entry)
-    else this.#entries[index] = entry
+    const next = index === -1
+      ? [...this.#entries, entry]
+      : this.#entries.map((existing, position) => (position === index ? entry : existing))
+    const liveCount = next.filter(candidate => candidate.status === 'active' || candidate.status === 'disputed').length
+    if (liveCount > this.#limits.maxEntries) {
+      throw new MemoryError(
+        `restoring this card would leave ${liveCount} live entries in the ${this.tier} tier, above the configured maximum of ${this.#limits.maxEntries}. Remove or archive another card first.`,
+        'MEMORY_STORE_FULL',
+      )
+    }
+    this.#entries = next
     this.#revision += 1
     this.#updatedAt = entry.updatedAt
   }

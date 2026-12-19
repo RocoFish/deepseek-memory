@@ -54,12 +54,27 @@ test('a blank DSH_HOME is treated as unset, not as an empty home', () => {
 
 test('the profile directory supplies the home when DSH_HOME is absent', () => {
   // The desktop host knows where its profile lives; the harness home is its parent.
+  // A Windows-shaped path is absolute only on Windows.
   assert.deepEqual(
     resolveHomeFromEnv({
       DSH_PROFILE_DIR: 'X:\\home\\.dsh\\profiles\\desktop',
       USERPROFILE: 'X:\\Users\\someone',
     }),
-    { home: dirname(dirname('X:\\home\\.dsh\\profiles\\desktop')), source: 'DSH_PROFILE_DIR parent' },
+    process.platform === 'win32'
+      ? { home: dirname(dirname('X:\\home\\.dsh\\profiles\\desktop')), source: 'DSH_PROFILE_DIR parent' }
+      : { home: undefined, source: 'unset' },
+  )
+  // A POSIX-shaped absolute profile path works on every platform.
+  assert.deepEqual(
+    resolveHomeFromEnv({ DSH_PROFILE_DIR: '/home/someone/.dsh/profiles/desktop' }),
+    { home: '/home/someone/.dsh', source: 'DSH_PROFILE_DIR parent' },
+  )
+})
+
+test('a relative DSH_PROFILE_DIR is ignored instead of rooting memory under the cwd', () => {
+  assert.deepEqual(
+    resolveHomeFromEnv({ DSH_PROFILE_DIR: 'relative/profiles/desktop' }),
+    { home: undefined, source: 'unset' },
   )
 })
 

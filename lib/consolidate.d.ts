@@ -21,7 +21,7 @@
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { MemoryConfig } from './config.ts';
-import { evaluateGate } from './gate.ts';
+import { evaluateGate, type GateDecision } from './gate.ts';
 import type { MemoryRuntime } from './runtime.ts';
 import { type MemoryTier } from './store.ts';
 import { type ChildRegistry, type SubagentConsolidator } from './subagent.ts';
@@ -35,12 +35,16 @@ export type ProposedAction = {
     readonly tier: MemoryTier;
     readonly text: string;
     readonly tags?: string[];
+    readonly subject?: string;
+    readonly key?: string;
 } | {
     readonly op: 'update';
     readonly tier: MemoryTier;
     readonly id: string;
     readonly text: string;
     readonly tags?: string[];
+    readonly subject?: string;
+    readonly key?: string;
 } | {
     readonly op: 'delete';
     readonly tier: MemoryTier;
@@ -88,10 +92,10 @@ export declare function validateAction(raw: unknown): {
  *
  * @returns the applied descriptions and the refusals.
  */
-export declare function applyActions(runtime: MemoryRuntime, actions: readonly ProposedAction[], now: number): {
+export declare function applyActions(runtime: MemoryRuntime, actions: readonly ProposedAction[], now: number, projectDir?: string | null): Promise<{
     applied: string[];
     rejected: string[];
-};
+}>;
 /** Gather the turn's text for the gate and the transcript, from session events. */
 export interface TurnCapture {
     /** User-role messages that entered the turn, in order. */
@@ -133,7 +137,29 @@ export interface ConsolidatorDeps {
          */
         readonly registry?: ChildRegistry;
     };
+    /** Plugin-lifetime cancellation; unload aborts in-flight work. */
+    readonly signal?: AbortSignal;
+    /** Session project directory for scoped stores and snapshots. */
+    readonly projectDir?: string | null;
+    /** Called when the child path proves unavailable, so the plugin can avoid retrying it every turn. */
+    readonly onChildUnavailable?: (detail: string) => void;
 }
+/**
+ * Run one consolidation as a direct model request.
+ *
+ * This is the **fallback** path, used only when no subagent provider is available.
+ * It asks for a JSON change set instead of letting a child call the memory tools,
+ * because a bare `LlmRuntime` request has no tool loop: there is nowhere for a
+ * tool call to execute. The trade-off is real and documented — the child path in
+ * `subagent.ts` is strictly better when the deployment can offer it.
+ *
+ * @param deps - live services.
+ * @param capture - the closed turn's text.
+ * @param reason - the gate's explanation, carried into the outcome.
+ * @param decision - the gate's signals.
+ * @param signal - cancellation, when still live.
+ */
+export declare function consolidateDirect(deps: ConsolidatorDeps, capture: TurnCapture, reason: string, decision: GateDecision, signal?: AbortSignal): Promise<ConsolidationOutcome>;
 /**
  * Run one consolidation, if the gate agrees.
  *

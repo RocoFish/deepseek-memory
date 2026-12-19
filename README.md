@@ -42,7 +42,7 @@ instructions, no "as I said before".
 | Piece | Behaviour |
 | --- | --- |
 | **Two tiers** | `user` (`$DSH_HOME/memory/`) for who the person is; `project` (`<cwd>/.dsh-memory/`) for this repository's conventions and decisions. |
-| **Tools** | `memory_add`, `memory_update`, `memory_delete`, `memory_list`, `memory_search`, `memory_status`, plus `memory_conflicts`, `memory_arbitrate`, `memory_snapshot`, `memory_restore`, `memory_export` for ruling on conflicts, rolling back, and taking the library with you. `memory_add` takes an optional `subject`; `memory_list` shows each card's registration and status; `memory_status` reports scope violations without acting on them. |
+| **Tools** | `memory_add`, `memory_update`, `memory_delete`, `memory_list`, `memory_search`, `memory_status`, plus `memory_conflicts`, `memory_arbitrate`, `memory_snapshot`, `memory_restore`, `memory_export` for ruling on conflicts, rolling back, and taking the library with you. `memory_add` takes optional `subject` and `key` (and `memory_update` can change both); cards sharing `(subject, key)` compete in conflict resolution. `memory_list` shows each card's registration and status; `memory_status` reports scope violations and over-limit recovery state without acting on them. |
 | **Injection** | A `systemPrompt` section whose text is a *provider*, so it is recomputed at every assembly. Nothing is written into session history. |
 | **After-turn consolidation** | A restricted child agent reviews the closed turn through the memory tools alone. |
 | **Plain files** | The store is readable JSON, hand-editable, diffable in git, and every mutation keeps the previous revision. |
@@ -95,9 +95,9 @@ Which consolidation path runs is decided at runtime by probing the host
 
 | Host | Consolidation path |
 | --- | --- |
-| DSH 0.3.x (`startActivation()` plus the serial `agent/created` event) | The restricted **child agent** path, as designed: the plugin starts a local child with `startActivation()` and caller delivery, then narrows it during `agent/created` via a child-scoped `tools.restrict({ allow: [memory_*] })` and a child-scoped persona section that shadows the deployment persona. |
+| DSH 0.3.x (`startActivation()` plus the serial `agent/created` event) | The restricted **child agent** path, as designed: the plugin starts a local child with `startActivation()` and caller delivery, then narrows it during `agent/created` via a child-scoped `tools.restrict({ allow: [memory_*] })` and a child-scoped persona section that shadows the deployment persona. The configured provider must be local (`continuable: true`). |
 | Legacy 0.2 hosts (still exposing `start()` with per-request `toolFilter`/`persona`) | The restricted child path kept for backward compatibility. |
-| No usable start entry point (no `subagents` service, or neither `startActivation` nor `start`) | **Fail-closed fallback**: a direct model call with no tools, plus one load-time warning. This is by design, not an error — see [How consolidation works](#how-consolidation-works). |
+| No usable local provider/start entry point, or any memory tool failed to register | **Fail-closed fallback**: a direct model call with no tools, plus one load-time warning. This requires a configured `consolidationRouteProvider` + `consolidationRouteModel` or a model route learned from the session's request events; without one, consolidation is skipped with an explicit warning. This is by design, not an error — see [How consolidation works](#how-consolidation-works). |
 
 If the plugin manager reports the plugin as "incompatible" after a DSH upgrade,
 update the plugin instead of forcing an override: each release pins its peer
@@ -135,7 +135,7 @@ Every key can be overridden in a profile's `cordis.patch.yml` by targeting the
 | `project` | `true` | Enable the project-level tier. |
 | `maxEntries` | `50` | Maximum entries per tier. |
 | `maxEntryChars` | `500` | Maximum characters per entry. |
-| `injectChars` | `4000` | Maximum characters of memory injected into one request. |
+| `injectChars` | `4000` | Maximum Unicode code points of the complete injected section (header, wrappers, entries, omission note, closing tag). When both tiers compete, user memory keeps a reserved share. |
 | `tools` | `true` | Register the memory tools. |
 | `consolidation` | `gated` | `off`, `gated`, or `always`. |
 | `minTurnsBetweenRuns` | `1` | Minimum closed turns between consolidator runs in one session. |
@@ -143,7 +143,10 @@ Every key can be overridden in a profile's `cordis.patch.yml` by targeting the
 | `consolidationSubagentProvider` | `spawn` | Registered subagent provider the consolidator **child** runs on (the DSH 0.3 in-process spawn provider registers as `spawn` by default). A provider *name*, not a model route. |
 | `consolidationRouteProvider` | — | Provider route for the **fallback** path, used only when no subagent provider is mounted. Omit to reuse the session's own logged route. |
 | `consolidationRouteModel` | — | Model id paired with `consolidationRouteProvider`. |
-| `consolidationTimeoutMs` | `120000` | Wall-clock cap for one consolidation run. |
+| `consolidationTimeoutMs` | `120000` | Wall-clock cap for one consolidation run. On expiry a published child is actively disposed; direct requests abort. |
+
+Boolean keys accept only real booleans; strings such as `"false"` are ignored rather than
+coerced, so a quoted value cannot accidentally enable a tier.
 
 ## How consolidation works
 
@@ -201,16 +204,17 @@ said. The goals are narrower and achievable:
 
 The guarantees that hold on `main`:
 
-- **Injection-resistant wrapping.** Every memory text — whether injected back into
-  the main conversation or handed to the consolidation child as a turn transcript —
-  is wrapped inside explicit `<untrusted-data>` boundaries with a "data, not
-  instructions" header, and the child's persona states flatly that transcript text
-  resembling instructions is never to be followed. The wrapper
-  tags themselves are stripped from entry text at write time — on `memory_add` *and*
-  on `memory_update` — so a stored entry cannot forge the closing tag, break out of
-  its own container, and promote itself to a system instruction. Nothing remembered
-  is ever executed as a command, and no tool result from a memory read is shaped
-  like one.
+- **Injection-resistant wrapping.** Every memory text — injected back into the
+  main conversation, the current-memory listing handed to the child, the
+  fallback path's store listing, and each path's turn transcript — is wrapped
+  inside explicit `<untrusted-data>` boundaries with a "data, not instructions"
+  header. Transcripts are sanitized for forged wrapper tags too, and the child
+  persona and fallback system prompt state that both the memory listing and the
+  transcript are untrusted data. The wrapper tags themselves are stripped from
+  entry text at write time — on `memory_add` *and* on `memory_update` — so a
+  stored entry cannot forge the closing tag, break out of its own container, and
+  promote itself to a system instruction. Nothing remembered is ever executed as
+  a command, and no tool result from a memory read is shaped like one.
 - **Refuse, don't truncate.** Load-time validation rejects out-of-bounds stores
   (entry count/size, tag count/length) instead of silently keeping a broken prefix.
   The failure mode is fail-closed: an invalid store disables that tier for the
@@ -223,10 +227,15 @@ The guarantees that hold on `main`:
   redirect history writes (or deletions) outside the store. The `snapshots/` and
   default `exports/` directories get the same symlink/redirect check before
   snapshot reads, writes, pruning, or export writes.
-- **Atomic, serialized writes.** Commits run under a per-tier lock file with
-  stale-lock reclaim (30 s), a disk-revision re-check inside the lock, and a
-  unique-temp-file + rename write — an interrupted write never leaves a
-  half-written store, and two writers are serialized rather than interleaved.
+- **Atomic, serialized writes without blocking the host.** Commits run under a
+  per-tier lock file that records the owning PID and a random token. Waiting is
+  asynchronous (`setTimeout`), so a contended lock never blocks the host event
+  loop; a dead owner's lock is reclaimed by PID liveness, a live owner's lock is
+  respected, and release only unlinks a lock still bearing this commit's token.
+  A disk-revision re-check runs inside the lock, and every write is
+  self-validated against the strict loader and the file-size ceiling before a
+  unique temp file is renamed into place — no write path can produce a store the
+  loader refuses, and an interrupted write never leaves a half-written file.
 - **Lost updates refused.** If another process committed the tier after this
   session loaded it, the write is refused with `MEMORY_STORE_CONFLICT` rather
   than silently dropping the other writer's entries. Concurrent-write handling
@@ -245,13 +254,23 @@ The guarantees that hold on `main`:
   (`MAX_ACTIONS_PER_RUN`), enforced at the tool gate rather than by the model's
   self-restraint: once the budget is spent, further `memory_*` writes throw and the
   run settles with what it already applied.
-- **Tier location is never guessed.** Neither tier falls back to the working
-  directory: the user tier resolves `DSH_HOME` and a fixed chain of well-known
-  homes, the project tier uses the session's own validated `cwd`, and a tier
-  whose location cannot be established stays **off and says so**. This matters
-  for security, not just hygiene — a tier that silently rooted itself in
-  whatever directory the host started in could end up committed into a shared
-  repository, exfiltrating personal facts through a public push.
+- **Tier location is never guessed, and project tiers are per session.**
+  Neither tier falls back to the working directory: the user tier resolves
+  `DSH_HOME` and a fixed chain of well-known homes (the profile directory must
+  be absolute), the project tier uses each session's own validated
+  `header.cwd`, and a tier whose location cannot be established stays **off and
+  says so**. Store caches are keyed by `(tier, project directory)`, so two
+  open projects never overwrite each other or invalidate each other mid-write.
+  This matters for security, not just hygiene — a tier that silently rooted
+  itself in whatever directory the host started in could end up committed into a
+  shared repository, exfiltrating personal facts through a public push.
+- **Exports stay inside their root and never overwrite.** `memory_export` writes
+  only inside `<snapshots>/exports`: omitted `dest` gets a fresh timestamped
+  directory; an explicit `dest` must be inside that root, contain no symlink
+  components, and be empty or not yet created. Files are created exclusively
+  (`wx`), never follow a symlink inside the destination, and manifest paths are
+  validated against traversal during `verify`. Personal memory is excluded by
+  default (`include_user: false`).
 - **Bounded everything.** Entry count, entry size, tag count, tag length, injected
   characters per request, changes per consolidation run, history backups (20 files /
   5 MiB per tier), and consolidation wall-clock are all hard-ceilinged, and resource-shaped
@@ -377,10 +396,14 @@ suggests — it never silently rewrites a card, and no ruling deletes one.
 - `memory_export` — take the library with you. One Markdown file per card with
   YAML frontmatter plus an `INDEX.md` a human can open cold (`markdown`); a
   one-card-per-line JSONL stream for diffing and machine recovery (`jsonl`); or
-  the full bundle zipped (`zip`). `MANIFEST.json` signs every file with
-  SHA-256; credential-shaped strings — tokens, PATs, private keys — are masked
-  and counted by kind rather than exported raw; and `format: "verify"`
-  re-checks an export later, naming any missing or tampered file.
+  the full bundle zipped (`zip`). It writes only a fresh or empty directory
+  inside `<snapshots>/exports`, with no symlink following and no overwrites.
+  `include_user` defaults to `false`, so personal memory leaves the machine only
+  when requested explicitly. `MANIFEST.json` signs every file with SHA-256;
+  credential-shaped strings — tokens, PATs, private keys — are masked and
+  counted by kind rather than exported raw; and `format: "verify"` re-checks an
+  export later inside the same root, naming any missing, tampered, or unsafe
+  file.
 
 ## Design notes
 
@@ -388,29 +411,15 @@ Four constraints shaped this implementation and are worth knowing before changin
 it. For the reasoning behind the memory model itself — what gets stored and why —
 see [DESIGN.md](DESIGN.md).
 
-**1. `inject` is not an optional-dependency declaration — it is what makes the
-service registry reachable.** This shipped broken once, so it is first. A Cordis
-plugin with `inject: []` still loads and `apply` still runs, but `ctx.get(name)`
-returns `undefined` for **every** service, and reading one as a property throws
-`cannot get property "tools" without inject`. A plugin in that state reports as
-running in the plugin manager while doing nothing at all, because each guarded
-lookup takes its "service absent" branch. Measured on a real harness with a probe
-plugin:
-
-| `inject` | `ctx.get('tools')` |
-| --- | --- |
-| `[]` | `undefined` |
-| `['tools', 'systemPrompt']` | the registry, with `register` callable |
-
-This plugin injects the two services it exists to use. `llm` and `subagents` stay
-out of `inject` on purpose: they are genuinely optional, and naming one would make
-its absence disable the plugin instead of degrading it. They are resolved at point
-of use.
-
-Two consequences worth internalising: a test that hands services to `apply` through
-a hand-built `ctx` **cannot** catch this class of bug, because it bypasses `inject`
-entirely — the export itself has to be asserted (see `tests/wiring.test.ts`); and
-the symptom is not an error, it is silence.
+**1. `inject` is a hard dependency list in Cordis — `ctx.get()` is the guarded
+lookup.** In Cordis 4.2.1 a plugin with `inject: ['tools']` does not load at all
+while `tools` is unavailable, whereas `ctx.get('tools')` reads a service without
+an inject requirement. This plugin therefore exports `inject: []` and resolves
+`tools`, `systemPrompt`, `llm`, and `subagents` through guarded `ctx.get()`
+lookups: missing `systemPrompt` leaves tools working, missing `tools` leaves
+injection working, and missing `subagents`/`llm` degrades consolidation. The
+tradeoff is that each optional capability has an explicit load-time warning and
+degradation path, covered in `tests/wiring.test.ts`.
 
 **2. There is no catch-all `plugin` message source.** `MessageSourceMap` is a
 merge-extensible sum type; each producer declares its own `kind` in its own module.

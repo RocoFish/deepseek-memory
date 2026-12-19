@@ -40,3 +40,17 @@ test('non-numeric junk is ignored as before', () => {
 test('the default consolidator provider is the DSH 0.3 spawn provider', () => {
   assert.equal(resolveConfig({}).consolidationSubagentProvider, 'spawn')
 })
+
+test('boolean options only accept real booleans, not quoted strings', () => {
+  const config = resolveConfig({ user: 'false', project: 'false', tools: 'false', keepHistory: 'false' })
+  assert.equal(config.user, true)
+  assert.equal(config.project, true)
+  assert.equal(config.tools, true)
+  assert.equal(config.keepHistory, true)
+
+  const off = resolveConfig({ user: false, project: false, tools: false, keepHistory: false })
+  assert.equal(off.user, false)
+  assert.equal(off.project, false)
+  assert.equal(off.tools, false)
+  assert.equal(off.keepHistory, false)
+})

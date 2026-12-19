@@ -162,3 +162,18 @@ test('a personal-topic card with a project subject is flagged as a suspected esc
   const { groups } = resolveEffective([wrongHome], { subjects: ['deepseek-memory'] })
   assert.equal(groups.length, 1, 'the card is readable but grouped under a project subject, which the arbitration view renders as suspicious')
 })
+
+test('control characters cannot make two distinct (subject, key) pairs collide', () => {
+  const first = card({ subject: 'a\u0001b', key: 'c', text: 'first fact' })
+  const second = card({ subject: 'a', key: 'b\u0001c', text: 'second fact' })
+  const { groups } = resolveEffective([first, second])
+  assert.equal(groups.length, 2, 'the group key encodes both labels unambiguously')
+})
+
+test('equal timestamps break ties by stable id order', () => {
+  const a = card({ subject: 's', key: 'k', text: 'same time A', updatedAt: 10 })
+  const b = card({ subject: 's', key: 'k', text: 'same time B', updatedAt: 10 })
+  const forward = resolveEffective([a, b]).groups[0]!
+  const reverse = resolveEffective([b, a]).groups[0]!
+  assert.equal(forward.effective.id, reverse.effective.id, 'the winner must not depend on input order')
+})

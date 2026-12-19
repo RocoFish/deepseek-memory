@@ -53,8 +53,11 @@ feature request. JSON rather than a database is the same choice again: the file
 
 **Decision:** entry count (per tier), entry size, tag count/length, injected
 characters per request, changes per consolidation run (8), history backups
-(20 files / 5 MiB per tier), and consolidation wall-clock are all
-hard-ceilinged. Resource-shaped config options are clamped to these ceilings.
+(20 files / 5 MiB per tier), store file size (1 MiB), and consolidation
+wall-clock are all hard-ceilinged. Resource-shaped config options are clamped
+to these ceilings. Every write path self-validates before landing, and the
+loader can open an over-capacity file in recovery mode (read/delete only) so
+lowering `maxEntries` never bricks a tier.
 
 **Why:** an unbounded memory store is a denial-of-service against the user's
 own context window. Limits are fail-safe: a store that hits its ceiling
@@ -65,9 +68,12 @@ not silent truncation.
 
 **Decision:** memory content is parsed defensively at load time, injected inside
 `<untrusted-data>` boundaries, and wrapped with a "data, not instructions"
-header. Out-of-bounds or forged stores are refused at load, never truncated.
-Wrapper tags are stripped from entry text at write time so a stored entry cannot
-forge its own closing tag.
+header. The same wrapping covers the store listing and transcript in both
+consolidation paths. Out-of-bounds or forged stores are refused at load, never
+truncated. Wrapper tags are stripped from entry text at write time and from
+transcripts before wrapping, so neither can forge a closing tag. Export writes
+are confined to the export root, refuse symlinks and existing files, and
+exclude personal memory by default.
 
 **Why:** memory text flows into the system prompt of every future session. A
 corrupted or hostile entry is not a data bug — it is a prompt-injection vector.

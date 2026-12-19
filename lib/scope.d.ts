@@ -27,6 +27,8 @@
 import type { MemoryEntry, MemoryScope, MemoryTier } from './store.ts';
 /** Read-side precedence rank; lower wins. `session` outranks everything but is never persisted. */
 export declare const SCOPE_PRECEDENCE: Readonly<Record<MemoryScope, number>>;
+/** Unambiguous identity of one (subject, key) group. */
+export declare function groupKey(subject: string, key: string): string;
 /** The subjects a session is about; gates which `personal-topic` cards are readable. */
 export interface ResolutionContext {
     /** Subjects in play, e.g. ['deepseek-memory', 'math-modeling']. Matched case-insensitively. */

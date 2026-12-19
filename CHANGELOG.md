@@ -2,6 +2,101 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 1.2.0
+
+Security, lifecycle, and data-integrity fixes from the v2 audit of 1.1.1.
+
+**Fixed — turn lifecycle and consolidation**
+
+- Consolidation child sessions never trigger another consolidation: reserved
+  child ids stay registered until the child settles, and subagent sessions
+  (`header.origin === 'subagent'`) are ignored by both session capture and idle
+  triggers.
+- `consolidationTimeoutMs` now actually bounds a published child. Results are
+  waited on with a real deadline; on timeout or plugin unload the activation is
+  disposed and its mutation budget is disarmed. Plugin disposal also aborts
+  in-flight direct model requests.
+- A turn that closes while a consolidation is still running is queued
+  (`pending`) and reconsidered when the run settles instead of being dropped.
+- Turn capture folds on any new user message, ignores `interrupted` assistant
+  prefixes, and removes per-session state on `agent/disposed`. The status
+  listener is exception-contained.
+- Project memory is per session: `MemoryRuntime` caches stores by
+  `(tier, project directory)`, the prompt provider reads
+  `AssembleContext.session.header.cwd`, and tools/consolidation use the session's
+  recorded cwd. Two open projects no longer drift, overwrite, or invalidate each
+  other's cached store. Snapshots, restore, and export follow the same scope.
+
+**Fixed — trust boundaries and consolidation prompts**
+
+- The direct fallback path no longer puts store content in the system prompt.
+  The current-memory listing (filtered to effective cards) and the transcript
+  are both wrapped in `<untrusted-data>` blocks in a user data message.
+- The child prompt now wraps its `## Current memory` listing as untrusted data
+  as well, and the persona says both the memory listing and transcript are data.
+  Forged wrapper tags in transcripts are sanitized before wrapping.
+- `requestProposal` inspects the stream's terminal `finish` reason, so provider
+  `error`/`aborted` failures are reported with their diagnostic instead of as an
+  invalid change set.
+- The gate now requires a minimum signal weight of 40: assistant-only prose
+  (discounted to 10–12) can no longer trigger a consolidation run.
+
+**Fixed — storage, locking, and conflicts**
+
+- `memory_add` accepts an optional `key`; `memory_update` accepts `subject` and
+  `key`; the direct fallback's action schema accepts both. Cards sharing
+  `(subject, key)` now form arbitration groups through the model-facing tools.
+- `commit` is asynchronous: lock contention waits via timers and never blocks
+  the host event loop. Lock files record `{ pid, token }`; dead owners are
+  reclaimed by PID liveness, live owners are respected, and release only removes
+  a lock still carrying this commit's token.
+- Every commit self-validates with the strict loader and the 1 MiB file ceiling
+  before writing. `upsertRestored` enforces the live-card cap, restore
+  pre-validates final live counts, and an over-capacity file (for example after
+  lowering `maxEntries`) loads in recovery mode so entries can be listed and
+  deleted instead of bricking the tier.
+- Deduplication and update collision checks compare normalized text as well as
+  id, so `update` followed by `add` cannot create duplicate cards. Entry ids use
+  a 64-bit SHA-256 prefix for new cards; legacy ids remain readable.
+- Subject/key labels strip control characters and truncate by code point;
+  group keys use unambiguous JSON encoding (`["subject","key"]`), so control
+  characters cannot collapse distinct groups. `pickWinner` has a stable id
+  tie-break.
+
+**Security / hardening**
+
+- `memory_export` writes only inside the export root (`snapshots/exports`):
+  fresh or empty directory, no symlink components, exclusive file creation,
+  no overwrite, partial-write cleanup, and manifest path validation during
+  verify. `include_user` now defaults to `false`.
+- Query, subject, id, and restore-selection inputs are bounded.
+- `DSH_PROFILE_DIR` must be absolute; relative values no longer root the user
+  tier under the process cwd.
+- Boolean config options accept only real booleans (`"false"` is ignored).
+- Snapshot temp files use mode `0o600` and stale temp files are cleaned; parse
+  failures in snapshot reads use `MEMORY_STORE_UNREADABLE`.
+- `inject` is now empty: Cordis treats `inject` as a hard dependency list, so
+  tools/systemPrompt absence now degrades the plugin instead of preventing load.
+- Child eligibility checks provider lookup (`continuable: true`) before
+  attempting a start, requires all six memory tools to have registered, and
+  remembers provider start failures so external/unavailable providers go
+  straight to the fallback.
+
+**Injection / configuration**
+
+- `injectChars` is a true total budget in Unicode code points covering the
+  complete section (header, wrappers, headings, entries, omission note, closing
+  tag). User memory keeps a reserved share when project memory competes for the
+  budget; unused quota is offered to the other tier.
+
+**CI / tests / docs**
+
+- CI runs on Ubuntu, Windows, and macOS; tests run before `build` so the
+  committed-lib drift check is meaningful; `test:sandbox` runs; and
+  `tests/run.ts` includes `config.test.ts`.
+- Added regression coverage for all High/Medium findings and updated README,
+  README.zh, and DESIGN for the new guarantees.
+
 ## 1.1.1
 
 Follow-up fixes from the post-1.1.0 code review.

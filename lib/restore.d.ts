@@ -76,7 +76,7 @@ export interface RestoreSelection {
  *
  * @returns what changed, and the pre-restore backup id.
  */
-export declare function applyRestore(runtime: MemoryRuntime, snapshot: SnapshotFile, selections: readonly RestoreSelection[], now?: number): {
+export declare function applyRestore(runtime: MemoryRuntime, snapshot: SnapshotFile, selections: readonly RestoreSelection[], now?: number, projectDir?: string | null): Promise<{
     preRestoreId: string;
     touched: {
         tier: MemoryTier;
@@ -84,4 +84,4 @@ export declare function applyRestore(runtime: MemoryRuntime, snapshot: SnapshotF
         removed: number;
         modified: number;
     }[];
-};
+}>;

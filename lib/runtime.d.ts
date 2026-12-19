@@ -53,26 +53,30 @@ export declare class MemoryRuntime {
      */
     constructor(config: MemoryConfig, dshHome: string | undefined, cwd: (() => string | null | undefined) | string | null | undefined, now?: () => number);
     /** Tiers that are enabled and have a usable location. */
-    enabledTiers(): MemoryTier[];
+    enabledTiers(projectDir?: string | null): MemoryTier[];
     /** The store for one tier, loaded from disk on first use. */
     storeLimits(): {
         maxEntries: number;
         maxEntryChars: number;
     };
-    store(tier: MemoryTier): MemoryStore;
+    store(tier: MemoryTier, projectDir?: string | null): MemoryStore;
     /** Every enabled tier's store, in injection priority order. */
-    stores(): {
+    stores(projectDir?: string | null): {
         tier: MemoryTier;
         store: MemoryStore;
     }[];
-    /** Drop the cache so the next read observes on-disk edits. */
-    refresh(): void;
+    /**
+     * Drop cached stores. With no argument this clears every scope; with a project
+     * directory it clears only the user tier and that project's scope, leaving
+     * other sessions' stores untouched.
+     */
+    refresh(projectDir?: string | null): void;
     /**
      * Discard one tier's cached store without committing it, abandoning any
      * in-memory mutations made against it. The next `store(tier)` reloads from
      * disk, which is how a caller rolls a tier back to its on-disk state.
      */
-    discard(tier: MemoryTier): void;
+    discard(tier: MemoryTier, projectDir?: string | null): void;
     /**
      * Arm a cap on mutating memory-tool calls (add/update/delete).
      *
@@ -122,17 +126,21 @@ export declare class MemoryRuntime {
      * @param tier - which store to persist.
      * @param expected - the store object the caller mutated, when the caller holds one.
      */
-    commit(tier: MemoryTier, expected?: MemoryStore): CommitResult | undefined;
+    commit(tier: MemoryTier, expected?: MemoryStore, projectDir?: string | null): Promise<CommitResult | undefined>;
+    /** Disarm every mutation budget, for plugin shutdown. */
+    disarmAllMutationBudgets(): void;
     /** Convenience: the entry list a tool should show for one tier. */
-    list(tier: MemoryTier, query?: string): MemoryEntry[];
+    list(tier: MemoryTier, query?: string, projectDir?: string | null): MemoryEntry[];
     /** The directory one tier's store lives in. Creation is not implied. */
-    tierDir(tier: MemoryTier): string;
+    tierDir(tier: MemoryTier, projectDir?: string | null): string;
     /** Diagnose where each tier lives, for `memory_status` and for logs. */
-    describe(): {
+    describe(projectDir?: string | null): {
         tier: MemoryTier;
         file: string;
         dir: string;
         entries: number;
+        liveEntries: number;
+        liveOverflow: number;
         revision: number;
         readable: boolean;
     }[];

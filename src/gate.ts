@@ -48,6 +48,13 @@ interface Pattern {
 }
 
 /**
+ * Minimum signal weight required to run consolidation. User-side signals start
+ * at 40; assistant-only signals are discounted to 12 or less, so assistant
+ * prose alone can never trigger a run.
+ */
+export const MIN_RUN_WEIGHT = 40
+
+/**
  * Signals that a turn changed durable knowledge.
  *
  * Ordered by weight: an explicit request to remember always wins, then a
@@ -120,11 +127,15 @@ export function evaluateGate(input: GateInput): GateDecision {
   }
 
   const signals = [...found.values()].sort((left, right) => right.weight - left.weight)
-  return { run: signals.length > 0, signals }
+  return { run: (signals[0]?.weight ?? 0) >= MIN_RUN_WEIGHT, signals }
 }
 
 /** One-line explanation for logs, so a skipped or taken run is auditable. */
 export function describeDecision(decision: GateDecision): string {
-  if (!decision.run) return 'no durable signal'
+  if (!decision.run) {
+    return decision.signals.length === 0
+      ? 'no durable signal'
+      : `below threshold: ${decision.signals.map(signal => `${signal.kind}:"${signal.evidence}"`).join(', ')}`
+  }
   return decision.signals.map(signal => `${signal.kind}:"${signal.evidence}"`).join(', ')
 }

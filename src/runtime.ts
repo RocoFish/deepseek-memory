@@ -78,13 +78,18 @@ function resolveExistingPath(path: string): string {
   }
 }
 
-/** Sleep synchronously without timers, for lock backoff. */
-function sleepSync(milliseconds: number): void {
+/** Sleep without blocking the event loop, for async lock backoff. */
+function delay(milliseconds: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, milliseconds))
+}
+
+/** Whether a process id is still alive on this host. */
+function isProcessAlive(pid: number): boolean {
   try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds)
-  } catch {
-    const end = Date.now() + milliseconds
-    while (Date.now() < end) { /* fall back to spinning */ }
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
   }
 }
 
@@ -114,23 +119,17 @@ export interface CommitResult {
  * whenever a tool mutates, so external edits become visible at those points.
  */
 export class MemoryRuntime {
-  #stores = new Map<MemoryTier, MemoryStore>()
-  #locations = new Map<MemoryTier, TierLocation>()
+  #stores = new Map<string, MemoryStore>()
+  #locations = new Map<string, TierLocation>()
 
   readonly #config: MemoryConfig
   readonly #dshHome: string | undefined
   /**
-   * Resolved on demand, not captured once.
-   *
-   * The project directory is not knowable when the plugin is applied: it comes
-   * from the session's own record, which only exists once a session event arrives.
-   * A getter is also what lets a host switch projects without restarting the
-   * plugin. See `resolveCwd` in `./index.ts` for why the process working directory
-   * alone is not trustworthy.
+   * Default project directory, used when a caller does not supply a per-session
+   * one. The plugin resolves the session's own cwd and passes it explicitly;
+   * this default keeps unit tests and single-project callers simple.
    */
   readonly #cwd: () => string | null | undefined
-  /** The value `#cwd()` last produced, so a change can invalidate the cache. */
-  #cwdSeen: string | null | undefined
   readonly #now: () => number
   /**
    * Per-run caps on mutating memory-tool calls, armed only while a child
@@ -156,31 +155,29 @@ export class MemoryRuntime {
     this.#config = config
     this.#dshHome = dshHome
     this.#cwd = typeof cwd === 'function' ? cwd : () => cwd
-    this.#cwdSeen = this.#cwd()
     this.#now = now
   }
 
   /**
-   * The current project directory.
-   *
-   * When it changes, every memoized location and loaded store is dropped: they
-   * describe the old tree, and continuing to read them would show one project's
-   * memory while the user works in another.
+   * Resolve the project directory for one operation. `undefined` means "use the
+   * default"; `null` explicitly disables the project tier for this caller.
+   * Passing a session's own cwd is what keeps simultaneous sessions isolated.
    */
-  #projectDir(): string | null | undefined {
-    const current = this.#cwd()
-    if (current !== this.#cwdSeen) {
-      this.#cwdSeen = current
-      this.#locations.clear()
-      this.#stores.clear()
-    }
-    return current
+  #projectDirFor(projectDir: string | null | undefined): string | undefined {
+    const value = projectDir === undefined ? this.#cwd() : projectDir
+    return typeof value === 'string' && value.trim() !== '' ? value : undefined
+  }
+
+  /** Cache key for a tier and project directory; the user tier is host-global. */
+  #cacheKey(tier: MemoryTier, projectDir: string | null | undefined): string {
+    if (tier === 'user') return 'user'
+    return `project\u0000${this.#projectDirFor(projectDir) ?? ''}`
   }
 
   /** Tiers that are enabled and have a usable location. */
-  enabledTiers(): MemoryTier[] {
+  enabledTiers(projectDir?: string | null): MemoryTier[] {
     const tiers: MemoryTier[] = []
-    const cwd = this.#projectDir()
+    const cwd = this.#projectDirFor(projectDir)
     if (this.#config.project && typeof cwd === 'string' && cwd !== '') tiers.push('project')
     if (this.#config.user && typeof this.#dshHome === 'string' && this.#dshHome !== '') tiers.push('user')
     return tiers
@@ -198,10 +195,11 @@ export class MemoryRuntime {
    * later read (a link swapped in mid-flight), which is why `commit` re-checks
    * under the tier lock before touching the file.
    */
-  #location(tier: MemoryTier): TierLocation {
-    const cached = this.#locations.get(tier)
+  #location(tier: MemoryTier, projectDir?: string | null): TierLocation {
+    const key = this.#cacheKey(tier, projectDir)
+    const cached = this.#locations.get(key)
     if (cached !== undefined) return cached
-    const base = tier === 'project' ? this.#projectDir() ?? '' : this.#dshHome ?? ''
+    const base = tier === 'project' ? this.#projectDirFor(projectDir) ?? '' : this.#dshHome ?? ''
     const leaf = tier === 'project' ? PROJECT_MEMORY_DIR : USER_MEMORY_DIR
     const dir = join(base, leaf)
     const resolvedBase = resolveExistingPath(base)
@@ -220,7 +218,7 @@ export class MemoryRuntime {
       )
     }
     const location: TierLocation = { tier, dir, file, existed: existsSync(dir) }
-    this.#locations.set(tier, location)
+    this.#locations.set(key, location)
     return location
   }
 
@@ -254,10 +252,11 @@ export class MemoryRuntime {
     return { maxEntries: this.#config.maxEntries, maxEntryChars: this.#config.maxEntryChars }
   }
 
-  store(tier: MemoryTier): MemoryStore {
-    const cached = this.#stores.get(tier)
+  store(tier: MemoryTier, projectDir?: string | null): MemoryStore {
+    const key = this.#cacheKey(tier, projectDir)
+    const cached = this.#stores.get(key)
     if (cached !== undefined) return cached
-    const location = this.#location(tier)
+    const location = this.#location(tier, projectDir)
     const store = new MemoryStore(tier, {
       maxEntries: this.#config.maxEntries,
       maxEntryChars: this.#config.maxEntryChars,
@@ -270,7 +269,19 @@ export class MemoryRuntime {
             'MEMORY_STORE_MALFORMED',
           )
         }
-        store.load(JSON.parse(readFileSync(location.file, 'utf8')), location.file)
+        const parsed = JSON.parse(readFileSync(location.file, 'utf8'))
+        try {
+          store.load(parsed, location.file)
+        } catch (error) {
+          if (error instanceof MemoryError && error.code === 'MEMORY_STORE_OVER_CAPACITY') {
+            // A valid file can exceed the live cap after maxEntries is lowered.
+            // Load it in recovery mode: reads and deletions work, while commit's
+            // strict self-check refuses to persist an over-limit state.
+            store.load(parsed, location.file, { allowLiveOverflow: true })
+          } else {
+            throw error
+          }
+        }
       } catch (error) {
         // A malformed store must not take the plugin down with it: the user can
         // still see the file and fix it, and everything else keeps working.
@@ -282,19 +293,31 @@ export class MemoryRuntime {
           )
       }
     }
-    this.#stores.set(tier, store)
+    this.#stores.set(key, store)
     return store
   }
 
   /** Every enabled tier's store, in injection priority order. */
-  stores(): { tier: MemoryTier; store: MemoryStore }[] {
-    return this.enabledTiers().map(tier => ({ tier, store: this.store(tier) }))
+  stores(projectDir?: string | null): { tier: MemoryTier; store: MemoryStore }[] {
+    return this.enabledTiers(projectDir).map(tier => ({ tier, store: this.store(tier, projectDir) }))
   }
 
-  /** Drop the cache so the next read observes on-disk edits. */
-  refresh(): void {
-    this.#stores.clear()
-    this.#locations.clear()
+  /**
+   * Drop cached stores. With no argument this clears every scope; with a project
+   * directory it clears only the user tier and that project's scope, leaving
+   * other sessions' stores untouched.
+   */
+  refresh(projectDir?: string | null): void {
+    if (projectDir === undefined) {
+      this.#stores.clear()
+      this.#locations.clear()
+      return
+    }
+    const projectKey = this.#cacheKey('project', projectDir)
+    this.#stores.delete('user')
+    this.#stores.delete(projectKey)
+    this.#locations.delete('user')
+    this.#locations.delete(projectKey)
   }
 
   /**
@@ -302,8 +325,8 @@ export class MemoryRuntime {
    * in-memory mutations made against it. The next `store(tier)` reloads from
    * disk, which is how a caller rolls a tier back to its on-disk state.
    */
-  discard(tier: MemoryTier): void {
-    this.#stores.delete(tier)
+  discard(tier: MemoryTier, projectDir?: string | null): void {
+    this.#stores.delete(this.#cacheKey(tier, projectDir))
   }
 
   /**
@@ -393,12 +416,12 @@ export class MemoryRuntime {
    * @param tier - which store to persist.
    * @param expected - the store object the caller mutated, when the caller holds one.
    */
-  commit(tier: MemoryTier, expected?: MemoryStore): CommitResult | undefined {
-    const store = this.store(tier)
-    const location = this.#location(tier)
+  async commit(tier: MemoryTier, expected?: MemoryStore, projectDir?: string | null): Promise<CommitResult | undefined> {
+    const store = this.store(tier, projectDir)
+    const location = this.#location(tier, projectDir)
 
     if (expected !== undefined && expected !== store) {
-      this.#stores.delete(tier)
+      this.discard(tier, projectDir)
       throw new MemoryError(
         `the ${tier} memory store was refreshed mid-write, so the pending change was made against a state this session no longer holds. The write was refused rather than risk overwriting newer state; re-read the store and retry.`,
         'MEMORY_STORE_STALE',
@@ -410,7 +433,7 @@ export class MemoryRuntime {
     // The whole check-and-write sequence runs under the per-tier lock, so two
     // processes cannot pass the revision check against the same base revision
     // and then both write (a lost update either way).
-    return this.#withLock(location, () => {
+    return await this.#withLock(location, () => {
       // The symlink check at location-resolve time cannot catch a link swapped
       // in afterwards; re-check under the lock, where the read below (and the
       // history backup's read of the same path) cannot race a concurrent
@@ -448,12 +471,36 @@ export class MemoryRuntime {
           // Another process committed this tier after we loaded it. Their entries
           // are real; dropping them silently is the failure a memory store must
           // not have. Drop the stale cache so the next read sees the truth.
-          this.#stores.delete(tier)
+          this.discard(tier, projectDir)
           throw new MemoryError(
             `the ${tier} memory store was changed by another process since this session loaded it (disk revision ${diskRevision}, loaded revision ${store.diskRevision}). The write was refused instead of overwriting the other writer's entries; re-read the store, merge, and retry.`,
             'MEMORY_STORE_CONFLICT',
           )
         }
+      }
+
+      // Self-check before anything is written: no write path may produce a file
+      // the strict loader would refuse. This catches over-limit live counts,
+      // entry/tag bounds, and serialized-size overflow before they brick a tier.
+      const filePayload = store.toFile(this.#now())
+      const payload = `${JSON.stringify(filePayload, undefined, 2)}\n`
+      const byteLength = Buffer.byteLength(payload, 'utf8')
+      if (byteLength > MAX_STORE_FILE_BYTES) {
+        this.discard(tier, projectDir)
+        throw new MemoryError(
+          `writing the ${tier} memory store would produce ${byteLength} bytes, above the ${MAX_STORE_FILE_BYTES}-byte ceiling. Remove or archive entries before writing.`,
+          'MEMORY_STORE_MALFORMED',
+        )
+      }
+      const validation = new MemoryStore(tier, {
+        maxEntries: this.#config.maxEntries,
+        maxEntryChars: this.#config.maxEntryChars,
+      })
+      try {
+        validation.load(JSON.parse(payload), location.file)
+      } catch (error) {
+        this.discard(tier, projectDir)
+        throw error
       }
 
       let historyPath: string | undefined
@@ -488,7 +535,6 @@ export class MemoryRuntime {
       // Temp file with a unique name, then rename: an interrupted write leaves
       // the old file intact, concurrent commits in one process cannot collide on
       // the temp name, and a failed write cleans up after itself.
-      const payload = `${JSON.stringify(store.toFile(this.#now()), undefined, 2)}\n`
       const temp = `${location.file}.tmp-${process.pid}-${randomUUID()}`
       try {
         writeFileSync(temp, payload, { encoding: 'utf8', mode: 0o600 })
@@ -513,22 +559,19 @@ export class MemoryRuntime {
    * queued, because a commit that cannot land in two seconds is better retried
    * by the caller with fresh state.
    */
-  #withLock<T>(location: TierLocation, action: () => T): T {
+  async #withLock<T>(location: TierLocation, action: () => T): Promise<T> {
     const lockPath = join(location.dir, LOCK_FILE)
+    const token = randomUUID()
     const deadline = Date.now() + LOCK_WAIT_MS
     for (;;) {
       try {
         const handle = openSync(lockPath, 'wx', 0o600)
         try {
-          writeFileSync(handle, `${process.pid}\n`)
+          writeFileSync(handle, JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }))
         } finally {
           closeSync(handle)
         }
-        try {
-          return action()
-        } finally {
-          try { unlinkSync(lockPath) } catch { /* a lock another process already reclaimed */ }
-        }
+        break
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
         if (this.#isStaleLock(lockPath)) {
@@ -541,13 +584,43 @@ export class MemoryRuntime {
             'MEMORY_STORE_LOCKED',
           )
         }
-        sleepSync(LOCK_RETRY_MS)
+        await delay(LOCK_RETRY_MS)
       }
+    }
+    try {
+      return action()
+    } finally {
+      this.#releaseLock(lockPath, token)
     }
   }
 
-  /** Whether the lock file exists and was last touched long enough ago to belong to a dead writer. */
+  /** Remove the lock only if it still holds this process's token. */
+  #releaseLock(lockPath: string, token: string): void {
+    try {
+      const raw = readFileSync(lockPath, 'utf8')
+      let ownerToken: unknown
+      try { ownerToken = (JSON.parse(raw) as { token?: unknown }).token } catch { ownerToken = undefined }
+      if (ownerToken === token) unlinkSync(lockPath)
+    } catch { /* already released or reclaimed */ }
+  }
+
+  /** Whether the lock belongs to a dead process (or is a stale legacy entry). */
   #isStaleLock(lockPath: string): boolean {
+    let raw: string
+    try {
+      raw = readFileSync(lockPath, 'utf8')
+    } catch {
+      return false
+    }
+    let pid: number | undefined
+    try {
+      const parsed = JSON.parse(raw) as { pid?: unknown }
+      if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid)) pid = parsed.pid
+    } catch {
+      const legacy = Number(raw.trim())
+      if (Number.isInteger(legacy) && legacy > 0) pid = legacy
+    }
+    if (pid !== undefined && pid > 0) return !isProcessAlive(pid)
     try {
       return Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS
     } catch {
@@ -584,25 +657,58 @@ export class MemoryRuntime {
     }
   }
 
+  /** Disarm every mutation budget, for plugin shutdown. */
+  disarmAllMutationBudgets(): void {
+    this.#scopedMutationBudgets.clear()
+    this.#unscopedMutationBudget = undefined
+  }
+
   /** Convenience: the entry list a tool should show for one tier. */
-  list(tier: MemoryTier, query?: string): MemoryEntry[] {
-    return this.store(tier).list(query)
+  list(tier: MemoryTier, query?: string, projectDir?: string | null): MemoryEntry[] {
+    return this.store(tier, projectDir).list(query)
   }
 
   /** The directory one tier's store lives in. Creation is not implied. */
-  tierDir(tier: MemoryTier): string {
-    return this.#location(tier).dir
+  tierDir(tier: MemoryTier, projectDir?: string | null): string {
+    return this.#location(tier, projectDir).dir
   }
 
   /** Diagnose where each tier lives, for `memory_status` and for logs. */
-  describe(): { tier: MemoryTier; file: string; dir: string; entries: number; revision: number; readable: boolean }[] {
-    return this.enabledTiers().map((tier) => {
-      const location = this.#location(tier)
+  describe(projectDir?: string | null): {
+    tier: MemoryTier
+    file: string
+    dir: string
+    entries: number
+    liveEntries: number
+    liveOverflow: number
+    revision: number
+    readable: boolean
+  }[] {
+    return this.enabledTiers(projectDir).map((tier) => {
+      const location = this.#location(tier, projectDir)
       try {
-        const store = this.store(tier)
-        return { tier, file: location.file, dir: location.dir, entries: store.size, revision: store.revision, readable: true }
+        const store = this.store(tier, projectDir)
+        return {
+          tier,
+          file: location.file,
+          dir: location.dir,
+          entries: store.size,
+          liveEntries: store.liveCount,
+          liveOverflow: store.liveOverflow,
+          revision: store.revision,
+          readable: true,
+        }
       } catch {
-        return { tier, file: location.file, dir: location.dir, entries: 0, revision: 0, readable: false }
+        return {
+          tier,
+          file: location.file,
+          dir: location.dir,
+          entries: 0,
+          liveEntries: 0,
+          liveOverflow: 0,
+          revision: 0,
+          readable: false,
+        }
       }
     })
   }

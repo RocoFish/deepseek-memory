@@ -130,12 +130,13 @@ export interface RestoreSelection {
  *
  * @returns what changed, and the pre-restore backup id.
  */
-export function applyRestore(
+export async function applyRestore(
   runtime: MemoryRuntime,
   snapshot: SnapshotFile,
   selections: readonly RestoreSelection[],
   now: number = Date.now(),
-): { preRestoreId: string; touched: { tier: MemoryTier; added: number; removed: number; modified: number }[] } {
+  projectDir?: string | null,
+): Promise<{ preRestoreId: string; touched: { tier: MemoryTier; added: number; removed: number; modified: number }[] }> {
   if (selections.length === 0) {
     throw new MemoryError(
       'restore needs at least one confirmed selection; run memory_restore with action "preview" first and pick the entries to apply.',
@@ -150,38 +151,52 @@ export function applyRestore(
   }
   // Backup first. This refreshes the runtime, so the stores loaded below are
   // the on-disk truth the diff was computed against.
-  const backup = createSnapshot(runtime, 'pre-restore', `restore:${snapshot.id}`, now)
-  runtime.refresh()
+  const backup = createSnapshot(runtime, 'pre-restore', `restore:${snapshot.id}`, now, projectDir)
+  runtime.refresh(projectDir)
 
-  // Validate every selection before mutating any store, so a bad token cannot
-  // leave earlier selections half-applied.
+  // Validate every selection before mutating any store, so a bad token or an
+  // over-limit result cannot leave earlier selections half-applied.
   const snapshotEntriesByTier = new Map<MemoryTier, Map<string, MemoryEntry>>()
   for (const tier of byTier.keys()) {
     snapshotEntriesByTier.set(tier, new Map((snapshot.tiers[tier]?.entries ?? []).map(entry => [entry.id, entry])))
   }
-  for (const selection of selections) {
-    if (selection.direction === 'remove') {
-      const store = runtime.store(selection.tier)
-      if (!store.entries().some(entry => entry.id === selection.id)) {
+  const maxEntries = runtime.storeLimits().maxEntries
+  for (const [tier, tierSelections] of byTier) {
+    const store = runtime.store(tier, projectDir)
+    let liveCount = store.liveCount
+    for (const selection of tierSelections) {
+      const current = store.entries().find(entry => entry.id === selection.id)
+      if (selection.direction === 'remove') {
+        if (current === undefined) {
+          throw new MemoryError(
+            `there is no memory entry with id ${selection.id}. Call memory_list to see the current ids.`,
+            'MEMORY_ENTRY_NOT_FOUND',
+          )
+        }
+        if (current.status === 'active' || current.status === 'disputed') liveCount -= 1
+        continue
+      }
+      const entry = snapshotEntriesByTier.get(tier)?.get(selection.id)
+      if (entry === undefined) {
         throw new MemoryError(
-          `there is no memory entry with id ${selection.id}. Call memory_list to see the current ids.`,
-          'MEMORY_ENTRY_NOT_FOUND',
+          `snapshot ${snapshot.id} holds no ${selection.id} in the ${selection.tier} tier; refusing to restore an entry it never captured.`,
+          'MEMORY_RESTORE_NOT_IN_SNAPSHOT',
         )
       }
-      continue
+      if (current !== undefined && (current.status === 'active' || current.status === 'disputed')) liveCount -= 1
+      if (entry.status === 'active' || entry.status === 'disputed') liveCount += 1
     }
-    const entry = snapshotEntriesByTier.get(selection.tier)?.get(selection.id)
-    if (entry === undefined) {
+    if (liveCount > maxEntries) {
       throw new MemoryError(
-        `snapshot ${snapshot.id} holds no ${selection.id} in the ${selection.tier} tier; refusing to restore an entry it never captured.`,
-        'MEMORY_RESTORE_NOT_IN_SNAPSHOT',
+        `applying these selections would leave ${liveCount} live entries in the ${tier} tier, above the configured maximum of ${maxEntries}. Select more removals or fewer restorations first.`,
+        'MEMORY_STORE_FULL',
       )
     }
   }
 
   const touched: { tier: MemoryTier; added: number; removed: number; modified: number }[] = []
   for (const [tier, tierSelections] of byTier) {
-    const store = runtime.store(tier)
+    const store = runtime.store(tier, projectDir)
     const snapshotEntries = snapshotEntriesByTier.get(tier)!
     let added = 0
     let removed = 0
@@ -198,11 +213,11 @@ export function applyRestore(
         if (selection.direction === 'add') added += 1
         else modified += 1
       }
-      runtime.commit(tier, store)
+      await runtime.commit(tier, store, projectDir)
     } catch (error) {
       // Roll the tier's cache back to disk: an aborted restore must not leave
       // uncommitted mutations visible to injection or the next write.
-      runtime.discard(tier)
+      runtime.discard(tier, projectDir)
       throw error
     }
     touched.push({ tier, added, removed, modified })
