@@ -121,6 +121,11 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
 }
 
+/** Only real booleans override a boolean default; strings such as "false" are not coerced. */
+function booleanOption(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback
+}
+
 /**
  * Merge user configuration onto the defaults and enforce every bound.
  * @param raw - whatever the loader passed as plugin config.
@@ -128,17 +133,17 @@ function optionalString(value: unknown): string | undefined {
 export function resolveConfig(raw: unknown): MemoryConfig {
   const input = (raw ?? {}) as Partial<MemoryConfig>
   return {
-    user: input.user !== false,
-    project: input.project !== false,
+    user: booleanOption(input.user, DEFAULT_CONFIG.user),
+    project: booleanOption(input.project, DEFAULT_CONFIG.project),
     maxEntries: positive(input.maxEntries, DEFAULT_CONFIG.maxEntries, 1, LIMITS.maxEntries),
     maxEntryChars: positive(input.maxEntryChars, DEFAULT_CONFIG.maxEntryChars, 16, LIMITS.maxEntryChars),
     injectChars: positive(input.injectChars, DEFAULT_CONFIG.injectChars, 0, LIMITS.injectChars),
-    tools: input.tools !== false,
+    tools: booleanOption(input.tools, DEFAULT_CONFIG.tools),
     consolidation: input.consolidation === 'off' || input.consolidation === 'always'
       ? input.consolidation
       : DEFAULT_CONFIG.consolidation,
     minTurnsBetweenRuns: positive(input.minTurnsBetweenRuns, DEFAULT_CONFIG.minTurnsBetweenRuns, 0, LIMITS.minTurnsBetweenRuns),
-    keepHistory: input.keepHistory !== false,
+    keepHistory: booleanOption(input.keepHistory, DEFAULT_CONFIG.keepHistory),
     consolidationSubagentProvider: optionalString(input.consolidationSubagentProvider) ?? DEFAULT_CONFIG.consolidationSubagentProvider,
     consolidationRouteProvider: optionalString(input.consolidationRouteProvider),
     consolidationRouteModel: optionalString(input.consolidationRouteModel),

@@ -18,7 +18,7 @@
  * @module deepseek-memory/snapshot
  */
 import { randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, sep } from 'node:path'
 import type { MemoryRuntime } from './runtime.ts'
 import type { MemoryTier, StoreFile } from './store.ts'
@@ -83,8 +83,8 @@ const SNAPSHOT_ID_PATTERN = /^(?:pre-op|pre-restore|daily|weekly|manual)-\d{4}-\
  * tier exists, otherwise the project tier's. Both capture targets stay
  * outside this directory, so a snapshot can never recursively contain itself.
  */
-export function snapshotBaseDir(runtime: MemoryRuntime): string {
-  const tiers = runtime.enabledTiers()
+export function snapshotBaseDir(runtime: MemoryRuntime, projectDir?: string | null): string {
+  const tiers = runtime.enabledTiers(projectDir)
   const host = tiers.includes('user') ? 'user' : tiers.includes('project') ? 'project' : undefined
   if (host === undefined) {
     throw new MemoryError(
@@ -92,7 +92,7 @@ export function snapshotBaseDir(runtime: MemoryRuntime): string {
       'MEMORY_NO_TIER',
     )
   }
-  return runtime.tierDir(host)
+  return runtime.tierDir(host, projectDir)
 }
 
 /**
@@ -103,8 +103,8 @@ export function snapshotBaseDir(runtime: MemoryRuntime): string {
  * reads, writes, and pruning outside the tier. Refuse any pre-existing path
  * that is a symlink, not a directory, or resolves anywhere else.
  */
-function snapshotDir(runtime: MemoryRuntime): string {
-  const base = snapshotBaseDir(runtime)
+function snapshotDir(runtime: MemoryRuntime, projectDir?: string | null): string {
+  const base = snapshotBaseDir(runtime, projectDir)
   const dir = join(base, SNAPSHOT_DIR)
   if (existsSync(dir)) {
     const stat = lstatSync(dir)
@@ -123,7 +123,15 @@ function snapshotDir(runtime: MemoryRuntime): string {
 /** Read the current on-disk store file for one tier, when it exists and parses. */
 function readStoreFile(file: string): StoreFile | undefined {
   if (!existsSync(file)) return undefined
-  const parsed = JSON.parse(readFileSync(file, 'utf8')) as StoreFile
+  let parsed: StoreFile
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8')) as StoreFile
+  } catch (error) {
+    throw new MemoryError(
+      `memory store at ${file} could not be parsed: ${error instanceof Error ? error.message : String(error)}`,
+      'MEMORY_STORE_UNREADABLE',
+    )
+  }
   if (typeof parsed !== 'object' || parsed === null || !Array.isArray(parsed.entries)) {
     throw new MemoryError(`memory store at ${file} has no entries array`, 'MEMORY_STORE_MALFORMED')
   }
@@ -131,10 +139,10 @@ function readStoreFile(file: string): StoreFile | undefined {
 }
 
 /** Every enabled tier's on-disk store file, keyed by tier. */
-export function readCurrentStores(runtime: MemoryRuntime): Partial<Record<MemoryTier, StoreFile>> {
-  runtime.refresh()
+export function readCurrentStores(runtime: MemoryRuntime, projectDir?: string | null): Partial<Record<MemoryTier, StoreFile>> {
+  runtime.refresh(projectDir)
   const current: Partial<Record<MemoryTier, StoreFile>> = {}
-  for (const row of runtime.describe()) {
+  for (const row of runtime.describe(projectDir)) {
     if (!row.readable) continue
     const file = readStoreFile(row.file)
     if (file !== undefined) current[row.tier] = file
@@ -155,14 +163,15 @@ export function createSnapshot(
   kind: SnapshotKind,
   trigger: string,
   now: number = Date.now(),
+  projectDir?: string | null,
 ): SnapshotMeta {
-  const tiers = readCurrentStores(runtime)
+  const tiers = readCurrentStores(runtime, projectDir)
   if (Object.keys(tiers).length === 0) {
     throw new MemoryError('there is no memory store on disk yet, so there is nothing to snapshot.', 'MEMORY_NOTHING_TO_SNAPSHOT')
   }
   const id = `${kind}-${new Date(now).toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`
   const payload: SnapshotFile = { snapshotVersion: SNAPSHOT_FORMAT, id, kind, trigger, createdAt: now, tiers }
-  const dir = snapshotDir(runtime)
+  const dir = snapshotDir(runtime, projectDir)
   // Snapshots hold whole tiers including personal data, so the directory is as
   // private as the store and history directories (0o700), not default umask.
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -170,19 +179,29 @@ export function createSnapshot(
   // Same write-then-rename discipline as the store itself.
   const temp = `${file}.tmp-${process.pid}-${randomUUID()}`
   try {
-    writeFileSync(temp, `${JSON.stringify(payload, undefined, 2)}\n`, 'utf8')
+    writeFileSync(temp, `${JSON.stringify(payload, undefined, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
     renameSync(temp, file)
   } catch (error) {
     try { rmSync(temp, { force: true }) } catch { /* nothing left to clean */ }
     throw error
   }
-  pruneSnapshots(runtime)
+  // Clean temp files left by crashed snapshot writers.
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!name.includes('.tmp-')) continue
+      const path = join(dir, name)
+      try {
+        if (Date.now() - statSync(path).mtimeMs > 3_600_000) rmSync(path, { force: true })
+      } catch { /* already gone */ }
+    }
+  } catch { /* best effort */ }
+  pruneSnapshots(runtime, projectDir)
   return { id, kind, trigger, createdAt: now, file }
 }
 
 /** Every snapshot, newest first. A missing directory is an empty list, not an error. */
-export function listSnapshots(runtime: MemoryRuntime): SnapshotMeta[] {
-  const dir = snapshotDir(runtime)
+export function listSnapshots(runtime: MemoryRuntime, projectDir?: string | null): SnapshotMeta[] {
+  const dir = snapshotDir(runtime, projectDir)
   if (!existsSync(dir)) return []
   const metas: SnapshotMeta[] = []
   for (const name of readdirSync(dir)) {
@@ -204,11 +223,11 @@ export function listSnapshots(runtime: MemoryRuntime): SnapshotMeta[] {
 }
 
 /** Load and validate one snapshot by id. */
-export function loadSnapshot(runtime: MemoryRuntime, id: string): SnapshotFile {
+export function loadSnapshot(runtime: MemoryRuntime, id: string, projectDir?: string | null): SnapshotFile {
   if (!SNAPSHOT_ID_PATTERN.test(id)) {
     throw new MemoryError(`"${id}" is not a snapshot id. Call memory_snapshot with action "list" to see the ids.`, 'MEMORY_SNAPSHOT_NOT_FOUND')
   }
-  const dir = snapshotDir(runtime)
+  const dir = snapshotDir(runtime, projectDir)
   const file = join(dir, `${id}.json`)
   if (!existsSync(file)) {
     throw new MemoryError(`there is no snapshot with id ${id}. Call memory_snapshot with action "list" to see the ids.`, 'MEMORY_SNAPSHOT_NOT_FOUND')
@@ -254,8 +273,8 @@ export function loadSnapshot(runtime: MemoryRuntime, id: string): SnapshotFile {
  * Enforce per-kind retention, oldest first. Failures are swallowed: pruning
  * is hygiene, and losing hygiene must never lose the snapshots themselves.
  */
-export function pruneSnapshots(runtime: MemoryRuntime): void {
-  const metas = listSnapshots(runtime)
+export function pruneSnapshots(runtime: MemoryRuntime, projectDir?: string | null): void {
+  const metas = listSnapshots(runtime, projectDir)
   const byKind = new Map<SnapshotKind, SnapshotMeta[]>()
   for (const meta of metas) {
     const bucket = byKind.get(meta.kind)
@@ -279,9 +298,9 @@ export function pruneSnapshots(runtime: MemoryRuntime): void {
  * store changes so little that finer timing buys nothing. Failures are the
  * caller's to log; a snapshot hiccup must never stop the plugin from loading.
  */
-export function maybeAutoSnapshot(runtime: MemoryRuntime, now: number = Date.now()): SnapshotMeta[] {
+export function maybeAutoSnapshot(runtime: MemoryRuntime, now: number = Date.now(), projectDir?: string | null): SnapshotMeta[] {
   const created: SnapshotMeta[] = []
-  const metas = listSnapshots(runtime)
+  const metas = listSnapshots(runtime, projectDir)
   const dayStart = new Date(now)
   dayStart.setHours(0, 0, 0, 0)
   const weekStart = new Date(dayStart)
@@ -290,10 +309,10 @@ export function maybeAutoSnapshot(runtime: MemoryRuntime, now: number = Date.now
   const latestDaily = metas.filter(meta => meta.kind === 'daily')[0]
   const latestWeekly = metas.filter(meta => meta.kind === 'weekly')[0]
   if (latestDaily === undefined || latestDaily.createdAt < dayStart.getTime()) {
-    created.push(createSnapshot(runtime, 'daily', 'auto-load', now))
+    created.push(createSnapshot(runtime, 'daily', 'auto-load', now, projectDir))
   }
   if (latestWeekly === undefined || latestWeekly.createdAt < weekStart.getTime()) {
-    created.push(createSnapshot(runtime, 'weekly', 'auto-load', now))
+    created.push(createSnapshot(runtime, 'weekly', 'auto-load', now, projectDir))
   }
   return created
 }

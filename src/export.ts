@@ -28,11 +28,11 @@
  * @module deepseek-memory/export
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import type { ArbitrationView } from './arbitrate.ts'
 import type { MemoryEntry, MemoryScope } from './store.ts'
-import { STORE_FORMAT } from './store.ts'
+import { MemoryError, STORE_FORMAT } from './store.ts'
 
 /** Bumped when the export shape changes. */
 export const EXPORTER_VERSION = '1'
@@ -363,18 +363,134 @@ export function assembleBundle(meta: {
   return { files, redaction }
 }
 
-/** Write a Markdown or JSONL export (flat directory) plus the ZIP next to it when asked. */
-export function writeBundle(dir: string, bundle: { files: BundleFile[]; redaction: RedactionReport }, zip: boolean, now: number = Date.now()): { dir: string; zipPath?: string } {
-  mkdirSync(dir, { recursive: true })
-  for (const file of bundle.files) {
-    const target = join(dir, ...file.path.split('/'))
-    mkdirSync(dirname(target), { recursive: true })
-    writeFileSync(target, file.data)
+/** A safe relative path inside an export bundle (no traversal, absolutes, or control characters). */
+function isSafeBundlePath(path: string): boolean {
+  if (path === '' || path.includes('\\') || path.startsWith('/')) return false
+  if (/[\u0000-\u001f\u007f]/.test(path)) return false
+  return path.split('/').every(part => part !== '' && part !== '.' && part !== '..')
+}
+
+/** Check that a target directory is a real (possibly not-yet-created) path inside root with no symlink components. */
+export function assertExportTarget(dir: string, root: string, requireEmpty: boolean): void {
+  const resolvedRoot = resolve(root)
+  const resolvedDir = resolve(dir)
+  if (resolvedDir === resolvedRoot || !resolvedDir.startsWith(resolvedRoot + sep)) {
+    throw new MemoryError(
+      `export destination ${resolvedDir} must be a directory inside the export root ${resolvedRoot}. Omit "dest" to use a fresh default export directory.`,
+      'MEMORY_EXPORT_DEST',
+    )
   }
-  if (!zip) return { dir }
-  const zipPath = join(dir, 'memory-export.zip')
-  writeFileSync(zipPath, buildZip(bundle.files, now))
-  return { dir, zipPath }
+  const rootStat = lstatSync(resolvedRoot, { throwIfNoEntry: false })
+  if (rootStat !== undefined && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
+    throw new MemoryError(
+      `the export root ${resolvedRoot} must be a real directory, not a symlink or file. Remove it or point it back inside the snapshots root.`,
+      'MEMORY_EXPORT_DEST',
+    )
+  }
+  let current = resolvedRoot
+  const parts = relative(resolvedRoot, resolvedDir).split(sep)
+  for (let index = 0; index < parts.length; index += 1) {
+    current = join(current, parts[index]!)
+    const stat = lstatSync(current, { throwIfNoEntry: false })
+    if (stat === undefined) break
+    if (stat.isSymbolicLink()) {
+      throw new MemoryError(
+        `export destination ${resolvedDir} contains a symbolic link at ${current}; refusing to follow it.`,
+        'MEMORY_EXPORT_DEST',
+      )
+    }
+    const last = index === parts.length - 1
+    if ((!last && !stat.isDirectory()) || (last && !stat.isDirectory())) {
+      throw new MemoryError(
+        `export destination ${resolvedDir} is not a real directory (${current} is not a directory).`,
+        'MEMORY_EXPORT_DEST',
+      )
+    }
+  }
+  if (requireEmpty) {
+    const targetStat = lstatSync(resolvedDir, { throwIfNoEntry: false })
+    if (targetStat !== undefined) {
+      if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+        throw new MemoryError(`export dest ${resolvedDir} must be a real directory, not a symlink or file.`, 'MEMORY_EXPORT_DEST')
+      }
+      if (readdirSync(resolvedDir).length > 0) {
+        throw new MemoryError(
+          `export dest ${resolvedDir} is not empty. Exports never overwrite or mix with existing files; choose a new empty directory.`,
+          'MEMORY_EXPORT_DEST',
+        )
+      }
+    }
+  }
+}
+
+/** Write a Markdown or JSONL export (flat directory) plus the ZIP next to it when asked. */
+export function writeBundle(
+  dir: string,
+  bundle: { files: BundleFile[]; redaction: RedactionReport },
+  zip: boolean,
+  now: number = Date.now(),
+  options: { root?: string } = {},
+): { dir: string; zipPath?: string } {
+  if (options.root !== undefined) assertExportTarget(dir, options.root, true)
+  else {
+    const stat = lstatSync(dir, { throwIfNoEntry: false })
+    if (stat !== undefined && (stat.isSymbolicLink() || !stat.isDirectory())) {
+      throw new MemoryError(`export dest ${dir} must be a real directory, not a symlink or file.`, 'MEMORY_EXPORT_DEST')
+    }
+    if (stat !== undefined && readdirSync(dir).length > 0) {
+      throw new MemoryError(`export dest ${dir} is not empty; exports never overwrite existing files.`, 'MEMORY_EXPORT_DEST')
+    }
+  }
+  const existed = existsSync(dir)
+  const createdFiles: string[] = []
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    for (const file of bundle.files) {
+      if (!isSafeBundlePath(file.path)) {
+        throw new MemoryError(`refusing to write an export file with an unsafe path: ${file.path}`, 'MEMORY_EXPORT_DEST')
+      }
+      const target = join(dir, ...file.path.split('/'))
+      const resolvedTarget = resolve(target)
+      if (!resolvedTarget.startsWith(resolve(dir) + sep)) {
+        throw new MemoryError(`refusing to write outside the export directory: ${file.path}`, 'MEMORY_EXPORT_DEST')
+      }
+      // Check every parent component for a symlink before creating/writing.
+      let parent = resolve(dir)
+      for (const segment of file.path.split('/').slice(0, -1)) {
+        parent = join(parent, segment)
+        const parentStat = lstatSync(parent, { throwIfNoEntry: false })
+        if (parentStat !== undefined && (parentStat.isSymbolicLink() || !parentStat.isDirectory())) {
+          throw new MemoryError(`export path ${file.path} crosses a symlink or non-directory at ${parent}.`, 'MEMORY_EXPORT_DEST')
+        }
+      }
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
+      const targetStat = lstatSync(target, { throwIfNoEntry: false })
+      if (targetStat !== undefined) {
+        throw new MemoryError(`export target ${target} already exists; exports never overwrite files.`, 'MEMORY_EXPORT_DEST')
+      }
+      writeFileSync(target, file.data, { flag: 'wx', mode: 0o600 })
+      createdFiles.push(target)
+    }
+    let zipPath: string | undefined
+    if (zip) {
+      zipPath = join(dir, 'memory-export.zip')
+      const zipStat = lstatSync(zipPath, { throwIfNoEntry: false })
+      if (zipStat !== undefined) {
+        throw new MemoryError(`export target ${zipPath} already exists; exports never overwrite files.`, 'MEMORY_EXPORT_DEST')
+      }
+      writeFileSync(zipPath, buildZip(bundle.files, now), { flag: 'wx', mode: 0o600 })
+      createdFiles.push(zipPath)
+    }
+    return zipPath === undefined ? { dir } : { dir, zipPath }
+  } catch (error) {
+    for (const created of createdFiles) {
+      try { rmSync(created, { force: true }) } catch { /* best effort */ }
+    }
+    if (!existed) {
+      try { rmSync(dir, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+    throw error
+  }
 }
 
 /**
@@ -382,10 +498,15 @@ export function writeBundle(dir: string, bundle: { files: BundleFile[]; redactio
  * present, every SHA-256 matching. Returns located problems, not a boolean,
  * because "a card is missing" only helps if you know which one.
  */
-export function verifyExport(dir: string): { ok: boolean; missing: string[]; mismatched: string[] } {
+export function verifyExport(dir: string, root?: string): { ok: boolean; missing: string[]; mismatched: string[] } {
+  if (root !== undefined) assertExportTarget(dir, root, false)
   const manifestPath = join(dir, 'MANIFEST.json')
-  if (!existsSync(manifestPath)) {
+  const manifestStat = lstatSync(manifestPath, { throwIfNoEntry: false })
+  if (manifestStat === undefined) {
     return { ok: false, missing: ['MANIFEST.json'], mismatched: [] }
+  }
+  if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+    return { ok: false, missing: ['MANIFEST.json (unsafe)'], mismatched: [] }
   }
   let manifest: ExportManifest
   try {
@@ -401,22 +522,42 @@ export function verifyExport(dir: string): { ok: boolean; missing: string[]; mis
   )
   const missing: string[] = []
   const mismatched: string[] = []
+  const resolvedDir = realpathSync(dir)
   for (const entry of listed) {
+    if (!isSafeBundlePath(entry.path)) {
+      missing.push(`unsafe:${entry.path}`)
+      continue
+    }
     const file = join(dir, ...entry.path.split('/'))
-    if (!existsSync(file)) {
+    const stat = lstatSync(file, { throwIfNoEntry: false })
+    if (stat === undefined) {
       missing.push(entry.path)
       continue
     }
-    if (sha256Hex(readFileSync(file)) !== entry.sha256) mismatched.push(entry.path)
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      missing.push(`unsafe:${entry.path}`)
+      continue
+    }
+    let resolvedFile: string
+    try { resolvedFile = realpathSync(file) } catch { missing.push(entry.path); continue }
+    if (!resolvedFile.startsWith(resolvedDir + sep)) {
+      missing.push(`unsafe:${entry.path}`)
+      continue
+    }
+    if (sha256Hex(readFileSync(resolvedFile)) !== entry.sha256) mismatched.push(entry.path)
   }
   // A bundle that gained files the manifest never signed is also dishonest.
   // The walk is bounded: verify is a model-reachable path, so a huge or deep
   // directory must not turn it into an unbounded read.
   const onDisk = new Set<string>()
-  const walk = (relative: string, depth: number): void => {
+  const walk = (relativePath: string, depth: number): void => {
     if (depth > 16 || onDisk.size > 4096) return
-    for (const item of readdirSync(join(dir, relative), { withFileTypes: true })) {
-      const child = relative === '' ? item.name : `${relative}/${item.name}`
+    for (const item of readdirSync(join(dir, relativePath), { withFileTypes: true })) {
+      const child = relativePath === '' ? item.name : `${relativePath}/${item.name}`
+      if (item.isSymbolicLink()) {
+        missing.push(`unsafe:${child}`)
+        continue
+      }
       if (item.isDirectory()) walk(child, depth + 1)
       else onDisk.add(child)
     }

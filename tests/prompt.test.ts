@@ -71,13 +71,37 @@ test('project memory is injected before user memory', () => {
 
 test('the character budget is a hard bound and omissions are disclosed', () => {
   const entries = Array.from({ length: 30 }, (_value, i) => entry(`m${i}`, `fact number ${i} `.repeat(6)))
-  const rendered = renderMemory([{ tier: 'project', label: 'Project', entries }], 400)
+  const budget = 1500
+  const rendered = renderMemory([{ tier: 'project', label: 'Project', entries }], budget)
   assert.ok(rendered.truncated, 'a small budget must truncate')
   assert.ok(rendered.omitted > 0)
   assert.match(rendered.text, /omitted for space/)
   assert.match(rendered.text, /memory_search/)
-  // Only what fits is claimed as injected.
   assert.ok(rendered.injected.length < entries.length)
+  // Only what fits is claimed as injected, and the COMPLETE section (header,
+  // wrappers, entries, footer) stays within the budget in code points.
+  assert.ok([...rendered.text].length <= budget, `section exceeded budget: ${[...rendered.text].length} > ${budget}`)
+})
+
+test('project memory cannot starve user memory out of the injection budget', () => {
+  const projectEntries = Array.from({ length: 20 }, (_value, i) => entry(`p${i}`, `project convention number ${i} `.repeat(5)))
+  const rendered = renderMemory([
+    { tier: 'project', label: 'Project', entries: projectEntries },
+    { tier: 'user', label: 'User', entries: [entry('u1', 'User uses pnpm, not npm.')] },
+  ], 2500)
+  assert.match(rendered.text, /User uses pnpm, not npm\./, 'personal memory keeps a reserved share of the budget')
+  assert.ok(rendered.text.indexOf('### Project') < rendered.text.indexOf('### User'))
+  assert.ok([...rendered.text].length <= 2500)
+})
+
+test('budget accounting uses Unicode code points', () => {
+  const emoji = '😀'.repeat(100)
+  const rendered = renderMemory([
+    { tier: 'user', label: 'User', entries: [entry('u1', emoji), entry('u2', emoji)] },
+  ], 1200)
+  // Each entry is 100 code points (200 UTF-16 units); both should fit in 1200
+  // code points once the fixed header/wrappers are counted.
+  assert.equal(rendered.injected.length, 2, 'code-point accounting must not halve emoji budgets')
 })
 
 test('a budget of zero injects nothing rather than ignoring the limit', () => {

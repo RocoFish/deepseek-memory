@@ -83,14 +83,15 @@ test('the assistant cannot create a preference, only narrate a decision', () => 
   })
   assert.equal(preference.run, false, 'assistant prose alone must not store a preference')
 
-  // But a decision it took is a legitimate durable fact, at reduced weight.
+  // Assistant-only decisions/constraints are recorded but fall below the run
+  // threshold; they must not trigger a consolidator run by themselves.
   const decision = evaluateGate({
     userMessages: [message('继续')],
     assistantText: 'We decided to standardize on tsdown for builds.',
   })
-  assert.equal(decision.run, true)
+  assert.equal(decision.run, false, 'assistant prose alone must not trigger consolidation')
   assert.equal(decision.signals[0]?.kind, 'decision')
-  assert.ok((decision.signals[0]?.weight ?? 0) < 50, 'assistant signals must weigh less than user signals')
+  assert.ok((decision.signals[0]?.weight ?? 0) < 40, 'assistant signals must be discounted below the run threshold')
 })
 
 test('the strongest signal wins and every match is reported', () => {

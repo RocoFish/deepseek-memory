@@ -37,14 +37,16 @@ export interface RenderedMemory {
     readonly truncated: boolean;
 }
 /**
- * Render the memory section.
+ * Render the memory section within a total character budget.
  *
- * Project-tier entries come first: a repository's conventions outrank a personal
- * habit when the two compete for the same budget, and the budget is the binding
- * constraint that keeps this section from growing without bound.
+ * The budget covers the complete section text — header, wrappers, headings,
+ * entries, omission note, and closing tag — in Unicode code points. When both
+ * tiers are present, 60% of the entry budget is reserved for the user tier so a
+ * large project store cannot crowd out standing personal facts; unused quota is
+ * then offered to the other tier.
  *
  * @param tiers - the enabled tiers, in priority order.
- * @param budgetChars - maximum characters of entry text to include.
+ * @param budgetChars - maximum code points of the complete section.
  * @returns the section text and what it contains.
  */
 export declare function renderMemory(tiers: readonly TierView[], budgetChars: number): RenderedMemory;

@@ -4,34 +4,15 @@
  * Shape follows the harness convention for a namespace plugin: named `name`,
  * `inject`, and `apply` exports, no default export.
  *
- * ## `inject` is not an optional-dependency declaration
+ * ## `inject` is a hard dependency list in Cordis
  *
- * `inject` is what makes the Cordis service registry reachable from this
- * context. With an empty list the plugin still loads and `apply` still runs — but
- * `ctx.get(name)` returns `undefined` for *every* service, and reading one as a
- * property throws `cannot get property "tools" without inject`. A plugin in that
- * state looks perfectly healthy (the plugin manager reports it running) while
- * doing nothing at all, because every guarded lookup takes its "service absent"
- * path.
- *
- * That is exactly what an empty `inject` cost this plugin: the prompt section was
- * never registered and no tool was ever registered, silently, in every
- * deployment. Measured on a real harness with a probe plugin:
- *
- * | `inject` | `ctx.get('tools')` |
- * |---|---|
- * | `[]` | `undefined` |
- * | `['tools', 'systemPrompt']` | the registry, with `register` callable |
- *
- * So the two services this plugin exists to use are injected. Everything else is
- * genuinely optional and is still resolved at point of use, because a service
- * absent from a deployment must degrade the plugin rather than prevent it from
- * starting:
- *
- * | service | absent |
- * |---|---|
- * | `llm` | no after-turn consolidation; injection and tools still work |
- * | `subagents` | consolidation falls back to a direct model request |
+ * In Cordis 4.2.1 `inject` names services the plugin *requires*: while any is
+ * unavailable the plugin does not load at all. `ctx.get(name)`, by contrast,
+ * reads a service without an inject requirement. Since this plugin is designed
+ * to degrade (injection-only without tools, tools-only without systemPrompt,
+ * fallback without subagents), it declares no hard inject dependencies and
+ * resolves every service through guarded `ctx.get` lookups. Missing services
+ * therefore produce the documented degradation instead of preventing load.
  *
  * @module deepseek-memory
  */

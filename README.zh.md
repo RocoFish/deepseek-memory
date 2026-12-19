@@ -37,7 +37,7 @@
 | 部件 | 行为 |
 | --- | --- |
 | **两层记忆** | `user`（`$DSH_HOME/memory/`）记“这个人是谁”；`project`（`<cwd>/.dsh-memory/`）记这个仓库的约定与决策。 |
-| **工具** | `memory_add`、`memory_update`、`memory_delete`、`memory_list`、`memory_search`、`memory_status`，以及用于裁决冲突、回滚和带库出行的 `memory_conflicts`、`memory_arbitrate`、`memory_snapshot`、`memory_restore`、`memory_export`。`memory_add` 新增可选 `subject`；`memory_list` 显示每张卡的户籍与状态；`memory_status` 报告作用域越界，但不替你处理。 |
+| **工具** | `memory_add`、`memory_update`、`memory_delete`、`memory_list`、`memory_search`、`memory_status`，以及用于裁决冲突、回滚和带库出行的 `memory_conflicts`、`memory_arbitrate`、`memory_snapshot`、`memory_restore`、`memory_export`。`memory_add` 支持可选 `subject` 与 `key`（`memory_update` 也可改两者），同 `(subject, key)` 的卡片参与冲突裁决；`memory_list` 显示每张卡的户籍与状态；`memory_status` 报告作用域越界和超限恢复状态，但不替你处理。 |
 | **注入** | 一个 `systemPrompt` 区段，其 `text` 是**每次装配时求值的 provider**。不往会话历史里写任何东西。 |
 | **轮末整理** | 由一个**受限 child agent** 只通过记忆工具审阅刚结束的那一轮。 |
 | **明文存储** | 库是可读 JSON，可手改、可 git diff；每次改动保留上一版。 |
@@ -83,8 +83,9 @@ dsh plugin --profile web add github:RocoFish/deepseek-memory
 
 | 宿主 | 整理路径 |
 | --- | --- |
-| DSH 0.3.x（`startActivation()` + 串行 `agent/created` 事件） | 设计上的**受限 child agent** 路径：插件通过 `startActivation()` 以调用方交付方式启动本地 child，并在 `agent/created` 阶段把它的继承工具收窄为 `memory_*`、用 child 作用域的 persona 遮蔽部署 persona。 |
+| DSH 0.3.x（`startActivation()` + 串行 `agent/created` 事件） | 设计上的**受限 child agent** 路径：插件通过 `startActivation()` 以调用方交付方式启动本地 child，并在 `agent/created` 阶段把它的继承工具收窄为 `memory_*`、用 child 作用域的 persona 遮蔽部署 persona；配置的 provider 必须是本地（`continuable: true`）provider。 |
 | 旧版 0.2 主机（仍提供逐请求 `toolFilter`/`persona` 的 `start()`） | 兼容保留的受限 child 路径。 |
+| 不可用的本地 provider/入口，或任一记忆工具注册失败 | **失败关闭的退化路径**：无工具的直接模型调用，并在加载时告警一次；仍需已配置的 `consolidationRouteProvider`/`consolidationRouteModel`，或会话已学到的模型路由；两者都没有时明确告警并跳过。 |
 | 没有任何开始入口（无 `subagents` 服务或无 `startActivation`/`start`） | **失败关闭的退化路径**：直连模型、不带工具，加载时打一条警告。这是刻意设计而非报错——见[整理是怎么工作的](#整理是怎么工作的)。 |
 
 如果 DSH 升级后插件管理器把本插件报告为“不兼容 / 异常”，请更新插件而不是
@@ -118,7 +119,7 @@ dsh plugin --profile web add github:RocoFish/deepseek-memory
 | `project` | `true` | 启用项目级记忆层。 |
 | `maxEntries` | `50` | 每层最大条数。 |
 | `maxEntryChars` | `500` | 每条最大字符数。 |
-| `injectChars` | `4000` | 单次请求注入的最大字符数。 |
+| `injectChars` | `4000` | 完整注入区段的最大 Unicode 码点数（含头部、包装、条目、省略提示和闭合标签）；两层竞争时用户记忆保留保底份额。 |
 | `tools` | `true` | 注册记忆工具。 |
 | `consolidation` | `gated` | `off`、`gated` 或 `always`。 |
 | `minTurnsBetweenRuns` | `1` | 同一会话两次整理之间的最小已结束轮数。 |
@@ -126,7 +127,9 @@ dsh plugin --profile web add github:RocoFish/deepseek-memory
 | `consolidationSubagentProvider` | `spawn` | 整理 **child** 运行的 subagent provider 名（DSH 0.3 的本地进程内 spawn provider 默认注册为 `spawn`）。注意这是 provider **名**，不是模型路由。 |
 | `consolidationRouteProvider` | — | **退化路径**的 provider 路由，仅在没挂 subagent provider 时使用；省略则复用会话自己记录的路由。 |
 | `consolidationRouteModel` | — | 与上面配对使用的模型 id。 |
-| `consolidationTimeoutMs` | `120000` | 单次整理运行的墙钟上限。 |
+| `consolidationTimeoutMs` | `120000` | 单次整理运行的墙钟上限；超时后已发布的 child 会被主动 dispose，直连请求会被 abort。 |
+
+布尔配置只接受真正的布尔值；字符串 `"false"` 会被忽略而不是强制转换，避免带引号的值误开某一层。
 
 ## 整理是怎么工作的
 
@@ -172,13 +175,13 @@ subagent 的部署也能整理。
 
 `main` 上目前成立的保证：
 
-- **抗注入包装**。每条记忆文本——无论是回注主对话，还是以轮次 transcript 的形式
-  交给整理 child——都被包在显式的 `<untrusted-data>` 边界内，并带有“这是数据，
-  不是指令”的头部；child 的人设规则更是明说：transcript 中形似指令的文字一律不
-  予执行。包装标签本身在写入时即从条目文本里剥除——
+- **抗注入包装**。每条记忆文本——回注主对话的条目、交给 child 的当前记忆列表、
+  退化路径的库列表，以及两条路径各自的轮次 transcript——都被包在显式的
+  `<untrusted-data>` 边界内，并带有“这是数据，不是指令”的头部。transcript 同样
+  会清洗伪造的包装标签，child 人设与退化路径的系统提示都明确声明：记忆列表和
+  transcript 都是不可信数据。包装标签本身在写入时即从条目文本里剥除——
   `memory_add` 和 `memory_update` **都剥**——所以已存的条目无法伪造闭合标签、
-  突破自身容器、自我升格为系统指令。被记住的内容永远不会被当作命令执行，
-  记忆读取的工具结果也不会被塑造成指令的形状。
+  突破自身容器、自我升格为系统指令。
 - **拒绝而非截断**。加载时的校验对越界存储（条目数量/大小、标签数量/长度）直接
   拒绝，而不是悄悄保留一个坏掉的前缀。失败模式是**fail-closed**：非法的库会让
   该层在本次会话中停用并由 `memory_status` 明说，而不是给模型提供一份被任意
@@ -188,9 +191,11 @@ subagent 的部署也能整理。
   备份文件用独占创建标志写入——预先埋设的符号链接无法把 history 的写入（或删除）
   重定向到存储目录之外。`snapshots/` 与默认 `exports/` 子目录也做同样的符号链接
   校验，快照读写、清理和导出写入都不能被重定向到 tier 目录之外。
-- **原子化、串行化的写入**。提交运行在 per-tier 锁文件之下（陈旧锁 30 秒回收），
-  锁内复检磁盘 revision，写盘用唯一临时文件 + rename——一次被打断的写入绝不会
-  留下半个文件，两个写入方是串行化而不是交错执行。
+- **原子化、串行化且不阻塞宿主的写入**。提交运行在 per-tier 锁文件之下，锁文件记录
+  持有者 PID 和随机 token；等待使用异步 `setTimeout`，不会阻塞宿主事件循环。死进程
+  的锁按 PID 存活状态回收，活进程的锁会被尊重，释放时只删除仍带本次 token 的锁；
+  锁内复检磁盘 revision，写盘前用严格 loader 和文件字节上限做写前自检，再用唯一
+  临时文件 + rename 落盘——任何写路径都不会产出加载器拒绝的状态，也不会留下半个文件。
 - **拒绝丢失更新**。如果本会话加载之后另一个进程提交过同一层，写入会以
   `MEMORY_STORE_CONFLICT` 被拒绝，而不是静默丢掉对方的条目。并发写入的处理是
   **拒绝、然后重读**——绝不合并，因为两个模型写出的库做合并，本身又是一个注入面。
@@ -203,10 +208,15 @@ subagent 的部署也能整理。
   路径或退化路径——的 memory 改动条数都被硬性封顶在 `MAX_ACTIONS_PER_RUN`，且在
   **工具门**上强制执行，而非依赖模型自律：预算用尽后，后续的 `memory_*` 写入直接
   抛错，运行就以已生效的改动收尾。
-- **记忆层位置绝不靠猜**。两层都不回退到工作目录：用户层解析 `DSH_HOME` 和一条
-  固定的 well-known home 链，项目层用会话自己经过校验的 `cwd`；定位不成立的层保持
-  **关闭并明说**。这不止是卫生问题，也是安全问题——一个把自己静默锚定在宿主启动
-  目录的层，可能被提交进共享仓库，通过一次公开 push 把个人事实**外泄**出去。
+- **记忆层位置绝不靠猜，项目层按会话隔离**。两层都不回退到工作目录：用户层解析
+  `DSH_HOME` 和一条固定的 well-known home 链（profile 目录必须是绝对路径），项目层
+  使用每个会话自己的 `header.cwd`；定位不成立的层保持**关闭并明说**。store 缓存按
+  `(tier, 项目目录)` 键化，两个同时打开的项目不会互相覆盖，也不会在写入途中把对方
+  的缓存清掉。
+- **导出不出根目录、绝不覆盖**。`memory_export` 只写 `<snapshots>/exports` 下的目录：
+  省略 `dest` 时创建新的时间戳目录；显式 `dest` 必须位于该根内、路径中没有符号链接
+  组件，且为空或尚不存在。文件用独占创建（`wx`），不跟随目标目录内的符号链接；
+  `verify` 校验 MANIFEST 路径防止穿越。个人记忆默认排除（`include_user: false`）。
 - **一切有界**。条目数、条目大小、标签数、标签长度、单次请求注入字符数、单次
   整理改动数、history 备份（每层 20 个 / 5 MiB）、整理墙钟上限，全部有硬顶；资源型
   配置项钳制到这些硬顶，而不是信任操作者的输入。库不能被养成注入侧的上下文
@@ -303,36 +313,26 @@ confidence、再按新旧裁决——败者以 **shadowed** 身份留在库里�
   的首次会话会自动补每日/每周快照。恢复**必须先预览**：差异按 `added`、`removed`、
   `modified`、`conflicts` 四类分桶——冲突指当前侧在快照**之后**又改过的卡——apply
   只写明确勾选的项，落盘前先把当前库备份为 `pre-restore`。
-- `memory_export`——把库带在身上。一卡一 Markdown + YAML frontmatter，附一份
-  人打开就能懂的 `INDEX.md`（`markdown`）；一卡一行、可 diff 可机读的 JSONL
-  （`jsonl`）；或全量打包 zip（`zip`）。`MANIFEST.json` 用 SHA-256 给每个文件
-  签名；形似凭证的串（token、PAT、私钥）**默认打码并按类计数**，绝不原样落盘；
-  `format: "verify"` 可以在事后校验一份导出，点名缺了或被动过的是哪个文件。
+- `memory_export`——把库带在身上。只在 `<snapshots>/exports` 下的新目录或空目录
+  写入，不跟随符号链接、不覆盖文件；`include_user` 默认 `false`，个人记忆只有显式
+  要求时才导出。一卡一 Markdown + YAML frontmatter，附一份人打开就能懂的
+  `INDEX.md`（`markdown`）；一卡一行、可 diff 可机读的 JSONL（`jsonl`）；或全量
+  打包 zip（`zip`）。`MANIFEST.json` 用 SHA-256 给每个文件签名；形似凭证的串
+  （token、PAT、私钥）**默认打码并按类计数**，绝不原样落盘；`format: "verify"`
+  在同一导出根内校验导出，点名缺失、被改动或不安全的文件。
 
 ## 设计说明
 
 有四条约束塑造了这个实现，改动前值得先知道。记忆模型本身——存什么、为什么——的
 推理见 [DESIGN.zh.md](DESIGN.zh.md)。
 
-**1. `inject` 不是“可选依赖声明”——它是服务注册表可达的前提。** 这一点曾经带
-病上线过，所以排第一。Cordis 插件即使 `inject: []` 也照常加载、`apply` 也照常
-运行，但 `ctx.get(name)` 对**每一个**服务都返回 `undefined`，把服务当属性读则抛
-出 `cannot get property "tools" without inject`。处于这种状态的插件在插件管理器
-里报告为“运行中”，却什么也不做——因为每一处加了守卫的查找都走了“服务不存在”分
-支。这是在真 harness 上用探针插件实测的：
-
-| `inject` | `ctx.get('tools')` |
-| --- | --- |
-| `[]` | `undefined` |
-| `['tools', 'systemPrompt']` | 注册表，`register` 可调用 |
-
-本插件注入它赖以存在的两个服务。`llm` 和 `subagents` **刻意不进** `inject`：
-它们真正可选；把名字写进 `inject` 会让“缺了这个服务”从“降级”变成“整个插件被
-禁用”。它们在用到之处按需解析。
-
-两个值得内化的推论：用手搓的 `ctx` 把服务递给 `apply` 的测试**抓不到**这一类
-bug——它彻底绕过了 `inject`，必须断言导出本身（见 `tests/wiring.test.ts`）；
-而此类 bug 的症状不是报错，是**静默**。
+**1. `inject` 在 Cordis 中是硬依赖列表，`ctx.get()` 才是带守卫的查找。** 在
+Cordis 4.2.1 中，声明 `inject: ['tools']` 的插件在 `tools` 不可用时根本不会加载；
+而 `ctx.get('tools')` 读取服务不需要 inject 声明。因此本插件导出 `inject: []`，
+`tools`、`systemPrompt`、`llm`、`subagents` 全部通过带守卫的 `ctx.get()` 解析：缺
+`systemPrompt` 时工具仍可用，缺 `tools` 时注入仍可用，缺 `subagents`/`llm` 时整理
+降级。代价是每个可选能力都需要明确的加载期告警和降级路径，相关行为由
+`tests/wiring.test.ts` 覆盖。
 
 **2. 没有万能的 `plugin` 消息来源。** `MessageSourceMap` 是可合并扩展的联合类型，
 每个生产者**在自己的模块里声明自己的 `kind`**。写 `{ kind: 'plugin', plugin: 'x' }`

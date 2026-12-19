@@ -17,7 +17,7 @@
  * @module deepseek-memory/arbitrate
  */
 import type { ResolutionContext } from './scope.ts'
-import { detectScopeViolation, resolveEffective } from './scope.ts'
+import { detectScopeViolation, groupKey, resolveEffective } from './scope.ts'
 import type { MemoryEntry, MemoryTier } from './store.ts'
 
 /** One card together with the tier that holds it. */
@@ -131,14 +131,14 @@ export function buildArbitrationView(
 
   const flagged: ArbitrationFlagged[] = []
   const groupKeys = new Set(
-    arbitrationGroups.map(group => `${group.subject.trim().toLowerCase()}\u0001${group.key.trim().toLowerCase()}`),
+    arbitrationGroups.map(group => groupKey(group.subject, group.key)),
   )
   for (const { entry, reason } of excluded) {
     if (reason === 'status') continue
     if (reason === 'imported') {
       // An imported card that shares a live group's (subject, key) is shown as
       // that group's pending layer; an unclaimed one is flagged on its own.
-      const claimed = groupKeys.has(`${entry.subject.trim().toLowerCase()}\u0001${entry.key.trim().toLowerCase()}`)
+      const claimed = groupKeys.has(groupKey(entry.subject, entry.key))
       if (claimed) {
         const group = arbitrationGroups.find(candidate =>
           candidate.subject.trim().toLowerCase() === entry.subject.trim().toLowerCase()

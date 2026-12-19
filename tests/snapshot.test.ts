@@ -42,13 +42,13 @@ function tool(runtime: MemoryRuntime, name: string) {
 
 /* ------------------------------------------------------------ snapshots */
 
-test('a snapshot captures both tiers as they live on disk', () => {
+test('a snapshot captures both tiers as they live on disk', async () => {
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'the build uses tsc', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     box.runtime.store('user').add({ text: 'the assistant is called 小鱼', origin: 'user', now: 1 })
-    box.runtime.commit('user')
+    await box.runtime.commit('user')
 
     const meta = createSnapshot(box.runtime, 'manual', 'test', 5000)
     assert.ok(meta.id.startsWith('manual-'))
@@ -62,18 +62,18 @@ test('a snapshot captures both tiers as they live on disk', () => {
   } finally { box.cleanup() }
 })
 
-test('snapshotting an empty library is refused, not recorded as an empty truth', () => {
+test('snapshotting an empty library is refused, not recorded as an empty truth', async () => {
   const box = sandbox()
   try {
     assert.throws(() => createSnapshot(box.runtime, 'manual', 'test'), /nothing to snapshot/)
   } finally { box.cleanup() }
 })
 
-test('snapshot ids are validated, never concatenated into paths', () => {
+test('snapshot ids are validated, never concatenated into paths', async () => {
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'a fact', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     assert.throws(() => loadSnapshot(box.runtime, '../../etc/passwd'), /not a snapshot id/)
     assert.throws(() => loadSnapshot(box.runtime, 'manual-2099-01-01T00-00-00-000Z-deadbeef'), /no snapshot with id/)
     // The exact shape the previous loose pattern accepted: kind-1/.../*.json
@@ -84,11 +84,11 @@ test('snapshot ids are validated, never concatenated into paths', () => {
   } finally { box.cleanup() }
 })
 
-test('pre-op snapshots are pruned to the newest twenty', () => {
+test('pre-op snapshots are pruned to the newest twenty', async () => {
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'a fact', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     for (let index = 0; index < 25; index += 1) {
       createSnapshot(box.runtime, 'pre-op', `op-${index}`, 10_000 + index * 1000)
     }
@@ -97,11 +97,11 @@ test('pre-op snapshots are pruned to the newest twenty', () => {
   } finally { box.cleanup() }
 })
 
-test('auto snapshots: one daily and one weekly today, nothing the same day, a new daily tomorrow', () => {
+test('auto snapshots: one daily and one weekly today, nothing the same day, a new daily tomorrow', async () => {
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'a fact', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     // 2026-11-23 is a Monday, so noon UTC sits inside the same local day/week
     // for any timezone within ±12h.
     const monday = Date.parse('2026-11-23T12:00:00Z')
@@ -120,7 +120,7 @@ test('auto snapshots: one daily and one weekly today, nothing the same day, a ne
 
 /* ---------------------------------------------------------------- export */
 
-test('a markdown bundle verifies, and a deleted card file is a located failure', () => {
+test('a markdown bundle verifies, and a deleted card file is a located failure', async () => {
   const box = sandbox()
   try {
     const dest = mkdtempSync(join(tmpdir(), 'memory-export-'))
@@ -156,7 +156,7 @@ test('a markdown bundle verifies, and a deleted card file is a located failure',
   } finally { box.cleanup() }
 })
 
-test('credential-shaped strings are masked in exports and counted in the manifest', () => {
+test('credential-shaped strings are masked in exports and counted in the manifest', async () => {
   const box = sandbox()
   try {
     const leaked = box.runtime.store('user').add({
@@ -188,7 +188,7 @@ test('credential-shaped strings are masked in exports and counted in the manifes
   } finally { box.cleanup() }
 })
 
-test('the hand-rolled zip carries every bundle file with correct sizes', () => {
+test('the hand-rolled zip carries every bundle file with correct sizes', async () => {
   const files = [
     { path: 'INDEX.md', data: Buffer.from('# hello\n') },
     { path: 'cards/m1234abcd.md', data: Buffer.from('---\n---\nbody\n') },
@@ -207,14 +207,14 @@ test('the hand-rolled zip carries every bundle file with correct sizes', () => {
 
 /* --------------------------------------------------------------- restore */
 
-test('a restore preview sorts changes into added, removed, modified, and conflicts', () => {
+test('a restore preview sorts changes into added, removed, modified, and conflicts', async () => {
   const box = sandbox()
   try {
     const store = box.runtime.store('project')
     const modifiedOld = store.add({ text: 'fact one, original wording', origin: 'user', now: 1 })
     const conflicted = store.add({ text: 'fact two, snapshot wording', origin: 'user', now: 1 })
     const readded = store.add({ text: 'fact three, deleted after the snapshot', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     const snapshot = loadSnapshot(box.runtime, createSnapshot(box.runtime, 'manual', 'test', 2000).id)
     // Snapshot creation refreshed the runtime cache, so mutations from here
     // must go through a freshly loaded store to survive the next commit.
@@ -228,7 +228,7 @@ test('a restore preview sorts changes into added, removed, modified, and conflic
     after.remove(readded.entry.id, 6000)
     // Removed: born after the snapshot.
     after.add({ text: 'fact four, born after the snapshot', origin: 'user', now: 7000 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
 
     const plan = diffRestore(snapshot, (() => { box.runtime.refresh(); return readCurrent(box) })())
     const tier = plan.tiers.find(entry => entry.tier === 'project')!
@@ -252,23 +252,23 @@ function readCurrent(box: { runtime: MemoryRuntime }): Parameters<typeof diffRes
   return current
 }
 
-test('restore applies only confirmed selections and backs the library up first', () => {
+test('restore applies only confirmed selections and backs the library up first', async () => {
   const box = sandbox()
   try {
     const store = box.runtime.store('project')
     const quiet = store.add({ text: 'fact one, original wording', origin: 'user', now: 1 })
     const removed = store.add({ text: 'fact three, deleted after the snapshot', origin: 'user', now: 1 })
     const survivor = store.add({ text: 'fact five, never in the snapshot', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     const snapshot = loadSnapshot(box.runtime, createSnapshot(box.runtime, 'manual', 'test', 2000).id)
     // The snapshot refreshed the cache; take a fresh store for post-snapshot edits.
     const after = box.runtime.store('project')
     after.update({ id: quiet.entry.id, text: 'fact one, reworded quietly', origin: 'user', now: 1500 })
     after.remove(removed.entry.id, 6000)
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
 
     const beforeApply = listSnapshots(box.runtime).length
-    const result = applyRestore(box.runtime, snapshot, [
+    const result = await applyRestore(box.runtime, snapshot, [
       { tier: 'project', id: quiet.entry.id, direction: 'modify' },
       { tier: 'project', id: removed.entry.id, direction: 'add' },
     ], 8000)
@@ -290,9 +290,9 @@ test('memory_arbitrate adopt takes a pre-op snapshot, demotes competitors, and c
   const box = sandbox()
   try {
     const project = box.runtime.store('project').add({ text: 'this repo tests with node:test', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     const global = box.runtime.store('user').add({ text: 'deepseek-memory tests with vitest', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
-    box.runtime.commit('user')
+    await box.runtime.commit('user')
 
     const result = await tool(box.runtime, 'memory_arbitrate').execute({
       action: 'adopt',
@@ -316,7 +316,7 @@ test('memory_arbitrate merge refuses to merge into the text of a card that alrea
   try {
     const first = box.runtime.store('project').add({ text: 'this repo tests with node:test', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
     const second = box.runtime.store('project').add({ text: 'deepseek-memory tests with vitest', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
 
     // Merging into the exact text of a source would make the "merged" card that
     // very source card, then supersede it with itself — a self-referential loop
@@ -365,7 +365,7 @@ test('memory_arbitrate confirm-import refuses personal-topic and accepts persona
       updatedAt: 1,
       origin: 'user',
     })
-    box.runtime.commit('user')
+    await box.runtime.commit('user')
 
     await assert.rejects(
       tool(box.runtime, 'memory_arbitrate').execute({ action: 'confirm-import', ids: ['i1a2b3c4'], scope: 'personal-topic' }, undefined),
@@ -388,9 +388,9 @@ test('memory_arbitrate refreshes the store cache before ruling, so a hand edit o
   const box = sandbox()
   try {
     const winner = box.runtime.store('project').add({ text: 'this repo tests with node:test', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     const loser = box.runtime.store('user').add({ text: 'deepseek-memory tests with vitest', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
-    box.runtime.commit('user')
+    await box.runtime.commit('user')
 
     // A second process (or a hand edit) commits the user tier while this
     // session's cache still holds the old copy.
@@ -415,7 +415,7 @@ test('memory_conflicts renders the console and changes nothing', async () => {
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'uses node:test', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     const before = readFileSync(join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE), 'utf8')
     const output = String(await tool(box.runtime, 'memory_conflicts').execute({}, undefined))
     assert.match(output, /deepseek-memory \/ test-runner/)
@@ -427,7 +427,7 @@ test('memory_restore refuses to apply without confirmed selections', async () =>
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'a fact', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     const snapshot = createSnapshot(box.runtime, 'manual', 'test')
     await assert.rejects(
       tool(box.runtime, 'memory_restore').execute({ snapshot: snapshot.id, action: 'apply', apply: [] }, undefined),
@@ -440,18 +440,24 @@ test('memory_export writes a verifiable markdown package through the tool', asyn
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'the build uses tsc', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     box.runtime.store('user').add({ text: 'the assistant is called 小鱼', origin: 'user', now: 1 })
-    box.runtime.commit('user')
-    const dest = mkdtempSync(join(tmpdir(), 'memory-tool-export-'))
-    const output = String(await tool(box.runtime, 'memory_export').execute({ format: 'markdown', dest }, undefined))
-    assert.match(output, /Exported 2 cards/)
-    const verified = verifyExport(dest)
+    await box.runtime.commit('user')
+    // include_user defaults to false, so only the project card is exported.
+    const output = String(await tool(box.runtime, 'memory_export').execute({ format: 'markdown' }, undefined))
+    assert.match(output, /Exported 1 cards/)
+    const exportedDir = /to (.+)$/m.exec(output)![1]!.trim()
+    const verified = verifyExport(exportedDir)
     assert.ok(verified.ok, `tool export must verify: ${JSON.stringify(verified)}`)
-    const index = readFileSync(join(dest, 'INDEX.md'), 'utf8')
-    assert.match(index, /entries: 2/)
-    assert.match(index, /includes_personal_global: true/)
-    rmSync(dest, { recursive: true, force: true })
+    const index = readFileSync(join(exportedDir, 'INDEX.md'), 'utf8')
+    assert.match(index, /entries: 1/)
+    assert.match(index, /includes_personal_global: false/)
+
+    // Explicit include_user=true includes the personal card as well.
+    const withUser = String(await tool(box.runtime, 'memory_export').execute({ format: 'markdown', include_user: true }, undefined))
+    assert.match(withUser, /Exported 2 cards/)
+    const userDir = /to (.+)$/m.exec(withUser)![1]!.trim()
+    assert.match(readFileSync(join(userDir, 'INDEX.md'), 'utf8'), /includes_personal_global: true/)
   } finally { box.cleanup() }
 })
 
@@ -461,7 +467,7 @@ test('memory_arbitrate merge creates the merged card and supersedes its sources'
     const store = box.runtime.store('project')
     const first = store.add({ text: 'repo tests with node:test', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
     const second = store.add({ text: 'repo tests with vitest', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
 
     const result = String(await tool(box.runtime, 'memory_arbitrate').execute({
       action: 'merge',
@@ -484,21 +490,21 @@ test('memory_arbitrate merge creates the merged card and supersedes its sources'
   } finally { box.cleanup() }
 })
 
-test('a restore rejected mid-way rolls the cache back and leaves disk untouched', () => {
+test('a restore rejected mid-way rolls the cache back and leaves disk untouched', async () => {
   const box = sandbox()
   try {
     const store = box.runtime.store('project')
     const base = store.add({ text: 'base fact', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     const snapshot = loadSnapshot(box.runtime, createSnapshot(box.runtime, 'manual', 'test', 2000).id)
     const after = box.runtime.store('project')
     const post = after.add({ text: 'post-snapshot fact', origin: 'user', now: 3000 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
 
     // Pre-validation accepts the first removal; applying the duplicate second
     // removal throws after the cache was already mutated. The tier must be
     // discarded so the cache matches disk again.
-    assert.throws(
+    await assert.rejects(
       () => applyRestore(box.runtime, snapshot, [
         { tier: 'project', id: post.entry.id, direction: 'remove' },
         { tier: 'project', id: post.entry.id, direction: 'remove' },
@@ -514,7 +520,7 @@ test('a restore rejected mid-way rolls the cache back and leaves disk untouched'
     // A bad selection is rejected before any earlier valid selection runs.
     const storeFile = join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE)
     const before = readFileSync(storeFile, 'utf8')
-    assert.throws(
+    await assert.rejects(
       () => applyRestore(box.runtime, snapshot, [
         { tier: 'project', id: base.entry.id, direction: 'add' },
         { tier: 'project', id: 'missing-id', direction: 'modify' },
@@ -543,7 +549,7 @@ test('memory_arbitrate confirm-import moves an imported card across tiers', asyn
       updatedAt: 1,
       origin: 'user',
     })
-    box.runtime.commit('user')
+    await box.runtime.commit('user')
 
     const result = String(await tool(box.runtime, 'memory_arbitrate').execute({
       action: 'confirm-import',
@@ -566,7 +572,7 @@ test('no-argument memory tools accept an omitted argument object', async () => {
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'uses node:test', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     const conflicts = String(await tool(box.runtime, 'memory_conflicts').execute(undefined, undefined))
     assert.match(conflicts, /deepseek-memory \/ test-runner/)
     const list = String(await tool(box.runtime, 'memory_list').execute(undefined, undefined))
@@ -574,12 +580,12 @@ test('no-argument memory tools accept an omitted argument object', async () => {
   } finally { box.cleanup() }
 })
 
-test('a symlinked snapshots directory cannot redirect snapshot writes outside the tier', () => {
+test('a symlinked snapshots directory cannot redirect snapshot writes outside the tier', async () => {
   const box = sandbox()
   const outside = mkdtempSync(join(tmpdir(), 'memory-snap-outside-'))
   try {
     box.runtime.store('user').add({ text: 'a personal fact', origin: 'user', now: 1 })
-    box.runtime.commit('user')
+    await box.runtime.commit('user')
     symlinkSync(outside, join(box.home, USER_MEMORY_DIR, SNAPSHOT_DIR), process.platform === 'win32' ? 'junction' : 'dir')
     assert.throws(() => createSnapshot(box.runtime, 'manual', 'test'), /snapshots directory/)
     assert.deepEqual(readdirSync(outside), [], 'nothing may be written through the symlink')
@@ -594,17 +600,151 @@ test('a symlinked default export directory cannot redirect writes outside the ti
   const outside = mkdtempSync(join(tmpdir(), 'memory-export-outside-'))
   try {
     box.runtime.store('project').add({ text: 'the build uses tsc', origin: 'user', now: 1 })
-    box.runtime.commit('project')
+    await box.runtime.commit('project')
     const memoryDir = join(box.home, USER_MEMORY_DIR)
     mkdirSync(memoryDir, { recursive: true })
     symlinkSync(outside, join(memoryDir, 'exports'), process.platform === 'win32' ? 'junction' : 'dir')
     await assert.rejects(
       () => tool(box.runtime, 'memory_export').execute({ format: 'markdown' }, undefined),
-      /default export directory/,
+      /export root|real directory/,
     )
     assert.deepEqual(readdirSync(outside), [], 'nothing may be written through the symlink')
   } finally {
     rmSync(outside, { recursive: true, force: true })
     box.cleanup()
   }
+})
+
+test('memory_add exposes key so contradictory cards form one arbitrable conflict group', async () => {
+  const box = sandbox()
+  try {
+    const add = tool(box.runtime, 'memory_add')
+    const first = String(await add.execute({
+      text: 'User uses pnpm, not npm.',
+      tier: 'user',
+      subject: 'preference',
+      key: 'package-manager',
+    }, undefined))
+    const second = String(await add.execute({
+      text: 'User uses npm, not pnpm.',
+      tier: 'user',
+      subject: 'preference',
+      key: 'package-manager',
+    }, undefined))
+    const conflicts = String(await tool(box.runtime, 'memory_conflicts').execute({}, undefined))
+    assert.match(conflicts, /\[preference \/ package-manager\]/)
+    assert.match(conflicts, /effective .* User uses (npm|pnpm)/)
+    assert.match(conflicts, /shadowed .* User uses (npm|pnpm)/)
+
+    const winnerId = /Stored (m[0-9a-f]+)/.exec(first)![1]!
+    const loserId = /Stored (m[0-9a-f]+)/.exec(second)![1]!
+    await tool(box.runtime, 'memory_arbitrate').execute({ action: 'adopt', ids: [winnerId] }, undefined)
+    const after = new MemoryRuntime(config, box.home, box.cwd, () => 2000)
+    const loser = after.store('user').entries().find(entry => entry.id === loserId)!
+    assert.equal(loser.status, 'superseded', 'adopting one value demotes the competing card')
+    assert.match(String(await tool(box.runtime, 'memory_list').execute({ tier: 'user' }, undefined)), new RegExp(winnerId))
+  } finally { box.cleanup() }
+})
+
+test('restore pre-validation refuses selections that would leave a tier over its live cap', async () => {
+  const box = sandbox({ maxEntries: 2 })
+  try {
+    const store = box.runtime.store('project')
+    const a = store.add({ text: 'fact alpha', origin: 'user', now: 1 })
+    const b = store.add({ text: 'fact beta', origin: 'user', now: 2 })
+    await box.runtime.commit('project')
+    const snapshot = loadSnapshot(box.runtime, createSnapshot(box.runtime, 'manual', 'test', 2000).id)
+    const after = box.runtime.store('project')
+    after.remove(a.entry.id, 3000)
+    after.add({ text: 'fact gamma', origin: 'user', now: 3000 })
+    await box.runtime.commit('project')
+    const file = join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE)
+    const before = readFileSync(file, 'utf8')
+
+    await assert.rejects(
+      () => applyRestore(box.runtime, snapshot, [{ tier: 'project', id: a.entry.id, direction: 'add' }], 4000),
+      /above the configured maximum|more removals/,
+    )
+    assert.equal(readFileSync(file, 'utf8'), before, 'a refused restore writes nothing')
+    assert.ok(box.runtime.store('project').entries().some(entry => entry.id === b.entry.id))
+  } finally { box.cleanup() }
+})
+
+test('memory_export refuses destinations outside its root and never overwrites existing files', async () => {
+  const box = sandbox()
+  try {
+    box.runtime.store('project').add({ text: 'the build uses tsc', origin: 'user', now: 1 })
+    await box.runtime.commit('project')
+    const outside = mkdtempSync(join(tmpdir(), 'memory-export-outside-'))
+    const victim = join(outside, 'INDEX.md')
+    writeFileSync(victim, '# IMPORTANT PROJECT README\n')
+    try {
+      await assert.rejects(
+        () => tool(box.runtime, 'memory_export').execute({ format: 'markdown', dest: outside }, undefined),
+        /inside the export root/,
+      )
+      assert.equal(readFileSync(victim, 'utf8'), '# IMPORTANT PROJECT README\n', 'an outside file must stay untouched')
+    } finally {
+      rmSync(outside, { recursive: true, force: true })
+    }
+
+    // A non-empty directory inside the export root is refused rather than mixed into.
+    const exportRoot = join(box.home, USER_MEMORY_DIR, 'exports')
+    mkdirSync(exportRoot, { recursive: true })
+    const occupied = join(exportRoot, 'occupied')
+    mkdirSync(occupied, { recursive: true })
+    writeFileSync(join(occupied, 'notes.txt'), 'keep me')
+    await assert.rejects(
+      () => tool(box.runtime, 'memory_export').execute({ format: 'markdown', dest: occupied }, undefined),
+      /not empty/,
+    )
+    assert.equal(readFileSync(join(occupied, 'notes.txt'), 'utf8'), 'keep me')
+  } finally { box.cleanup() }
+})
+
+test('memory_export refuses a symlink planted inside the destination', { skip: process.platform === 'win32' }, async () => {
+  const box = sandbox()
+  const outside = mkdtempSync(join(tmpdir(), 'memory-symlink-target-'))
+  try {
+    box.runtime.store('project').add({ text: 'the build uses tsc', origin: 'user', now: 1 })
+    await box.runtime.commit('project')
+    const exportRoot = join(box.home, USER_MEMORY_DIR, 'exports')
+    const dest = join(exportRoot, 'planted')
+    mkdirSync(dest, { recursive: true })
+    const target = join(outside, 'pwned.txt')
+    writeFileSync(target, 'original')
+    symlinkSync(target, join(dest, 'INDEX.md'))
+    await assert.rejects(
+      () => tool(box.runtime, 'memory_export').execute({ format: 'markdown', dest }, undefined),
+      /not empty|symbolic link/,
+    )
+    assert.equal(readFileSync(target, 'utf8'), 'original', 'writes must never follow a symlink inside the destination')
+  } finally {
+    rmSync(outside, { recursive: true, force: true })
+    box.cleanup()
+  }
+})
+
+test('verifyExport rejects manifest paths that traverse outside the export directory', async () => {
+  const box = sandbox()
+  try {
+    box.runtime.store('project').add({ text: 'the build uses tsc', origin: 'user', now: 1 })
+    await box.runtime.commit('project')
+    const base = join(box.home, USER_MEMORY_DIR, 'exports')
+    const dest = join(base, 'bundle')
+    const bundle = assembleBundle({
+      createdAt: 3000,
+      selection: { entries: box.runtime.store('project').entries(), exclusions: [], includesPersonalGlobal: false },
+      view: buildArbitrationView([{ tier: 'project', entry: box.runtime.store('project').entries()[0]! }]),
+      scopes: ['project'],
+    })
+    writeBundle(dest, bundle, false, Date.now(), { root: base })
+    const manifestPath = join(dest, 'MANIFEST.json')
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    manifest.files.push({ path: '../outside.txt', sha256: '0'.repeat(64), bytes: 0 })
+    writeFileSync(manifestPath, JSON.stringify(manifest))
+    const result = verifyExport(dest, base)
+    assert.equal(result.ok, false)
+    assert.ok(result.missing.some(item => item.includes('unsafe:../outside.txt')), 'traversal paths are rejected as unsafe')
+  } finally { box.cleanup() }
 })

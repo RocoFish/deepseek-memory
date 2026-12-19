@@ -69,6 +69,8 @@ function makeCtx(options: {
    * service with no start method at all.
    */
   subagentsStyle?: 'activation' | 'none'
+  /** When set, the fake subagent service exposes provider lookup with this `continuable` flag. */
+  providerContinuable?: boolean
 } = {}) {
   const omit = new Set(options.omit ?? [])
   const warns: string[] = []
@@ -118,6 +120,9 @@ function makeCtx(options: {
         if (omit.has('subagents')) return undefined
         if (options.subagentsStyle === 'none') return {}
         return {
+          ...(options.providerContinuable === undefined ? {} : {
+            getProvider: (providerName: string) => providerName === 'spawn' ? { continuable: options.providerContinuable } : undefined,
+          }),
           startActivation: async (request: SubagentActivationSpec): Promise<SubagentRunLike> => {
             childCalls.push(request)
             if (options.failChildStart === true) throw new Error('subagent provider "spawn" is not registered')
@@ -225,10 +230,10 @@ function makeCtx(options: {
       for (const listener of listeners.get('agent/status') ?? []) listener({ agent, status })
     },
     /** Render the memory section the plugin registered, if any. */
-    renderSection(): string {
+    renderSection(context?: unknown): string {
       const section = sections.find(entry => entry.name === 'memory')
       if (section === undefined) return ''
-      return typeof section.text === 'function' ? (section.text as () => string)() : String(section.text)
+      return typeof section.text === 'function' ? (section.text as (context?: unknown) => string)(context) : String(section.text)
     },
   }
 }
@@ -260,19 +265,13 @@ async function start(handle: ReturnType<typeof makeCtx>, config = configFixture(
   }
 }
 
-test('inject names the services the plugin exists to use', () => {
-  // This is not a formality. `inject` is what makes the Cordis service registry
-  // reachable: with an empty list `ctx.get(name)` returns undefined for EVERY
-  // service, so `apply` runs, finds nothing, and quietly registers neither the
-  // prompt section nor a single tool. The plugin then reports as running while
-  // doing nothing — which is precisely what shipped, and what this assertion
-  // exists to prevent from shipping again.
-  //
-  // The fake `ctx` used by the tests below hands services over directly and so
-  // cannot catch this; it has to be asserted on the export itself.
-  assert.ok(plugin.inject.length > 0, 'an empty inject makes the whole service registry unreachable')
-  assert.ok(plugin.inject.includes('tools'), '`tools` must be injected or the memory tools are never registered')
-  assert.ok(plugin.inject.includes('systemPrompt'), '`systemPrompt` must be injected or memory is never injected')
+test('the plugin declares no hard inject dependencies, so missing services degrade instead of blocking load', () => {
+  // In Cordis 4.2.1, `inject` is a hard requirement list (the plugin does not
+  // load while any service is missing), while `ctx.get()` reads a service
+  // without an inject requirement. This plugin resolves services with guarded
+  // `ctx.get()` calls so it can still inject without tools, or register tools
+  // without systemPrompt.
+  assert.deepEqual(plugin.inject, [])
 })
 
 test('apply registers the memory tools and the prompt section', async () => {
@@ -418,7 +417,7 @@ test('a host whose subagent service exposes no start entry point consolidates vi
     await settle()
 
     assert.equal(handle.childCalls.length, 0, 'a host with no start entry point cannot run a narrowed child')
-    assert.ok(handle.warns.some(message => message.includes('no subagent start entry point')),
+    assert.ok(handle.warns.some(message => /unavailable or not a local|no subagent start entry point/.test(message)),
       'the plugin must say once at load that the child path is unavailable')
     const rendered = handle.renderSection()
     assert.match(rendered, /the build uses tsc/,
@@ -609,5 +608,156 @@ test('the direct fallback keeps both delta-streamed and block-only text', async 
     handle.emitStatus('session-1')
     await settle()
     assert.match(handle.renderSection(), /the build uses tsc/)
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('the consolidation child turn cannot recursively trigger another consolidation', async () => {
+  const handle = makeCtx({
+    onChild: () => ({
+      result: new Promise(() => { /* held open until the test releases it */ }),
+      dispose: () => {},
+    }),
+  })
+  const started = await start(handle)
+  try {
+    handle.emitSession('session-1', userEvent('记住我们的构建用 tsc', 1))
+    handle.emitSession('session-1', assistantEvent('好。', 2))
+    handle.emitStatus('session-1')
+    await settle()
+    assert.equal(handle.childCalls.length, 1)
+    const childId = String(handle.childCalls[0]!.childId)
+
+    // Events emitted for the child's own session must be ignored while the
+    // reservation is live, even though its prompt embeds the parent transcript.
+    handle.emitSession(childId, userEvent('记住我们的构建用 tsc', 3))
+    handle.emitSession(childId, assistantEvent('记住', 4))
+    handle.emitStatus(childId)
+    await settle()
+    assert.equal(handle.childCalls.length, 1, 'a child turn must never start another consolidator')
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('a turn that closes while consolidation is running is queued and run afterward', async () => {
+  let releaseFirst: ((value: { stopReason: string; structured?: unknown }) => void) | undefined
+  let call = 0
+  const handle = makeCtx({
+    onChild: () => {
+      call += 1
+      if (call === 1) {
+        return {
+          result: new Promise((resolve) => { releaseFirst = resolve }),
+          dispose: () => {},
+        }
+      }
+      return {
+        result: Promise.resolve({ stopReason: 'completed', structured: { summary: 'second run', changed: false } }),
+        dispose: () => {},
+      }
+    },
+  })
+  const started = await start(handle)
+  try {
+    handle.emitSession('session-1', userEvent('记住我们的构建用 tsc', 1))
+    handle.emitSession('session-1', assistantEvent('好。', 2))
+    handle.emitStatus('session-1')
+    await settle()
+    assert.equal(handle.childCalls.length, 1)
+
+    handle.emitSession('session-1', userEvent('记住部署要先跑迁移', 10))
+    handle.emitSession('session-1', assistantEvent('好。', 11))
+    handle.emitStatus('session-1')
+    await settle()
+    assert.equal(handle.childCalls.length, 1, 'no overlapping run starts while the first is in flight')
+
+    releaseFirst!({ stopReason: 'completed', structured: { summary: 'first', changed: false } })
+    await settle()
+    assert.equal(handle.childCalls.length, 2, 'the queued turn is consolidated after the first run settles')
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('missing tools and systemPrompt services degrade the plugin instead of blocking load', async () => {
+  const handle = makeCtx({ omit: ['tools', 'systemPrompt'] })
+  const started = await start(handle)
+  try {
+    assert.equal(handle.registered.length, 0)
+    assert.equal(handle.sections.length, 0)
+    assert.ok(handle.warns.some(message => message.includes('systemPrompt service is absent')))
+    assert.ok(handle.warns.some(message => message.includes('tools service is absent')))
+    // The plugin still reacts to lifecycle events without throwing.
+    handle.emitSession('session-1', userEvent('记住这个', 1))
+    handle.emitStatus('session-1')
+    await settle()
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('a non-local provider is rejected before start and goes straight to fallback', async () => {
+  const handle = makeCtx({
+    providerContinuable: false,
+    llmReply: '{"actions":[{"op":"add","tier":"project","text":"the build uses tsc"}]}',
+  })
+  const started = await start(handle)
+  try {
+    handle.emitSession('session-1', routeEvent('deepseek-official', 'deepseek-flash'))
+    handle.emitSession('session-1', userEvent('记住我们的构建用 tsc', 1))
+    handle.emitSession('session-1', assistantEvent('好。', 2))
+    handle.emitStatus('session-1')
+    await settle()
+    assert.equal(handle.childCalls.length, 0, 'no doomed child start attempt on an external provider')
+    assert.ok(handle.warns.some(message => /unavailable or not a local/.test(message)))
+    assert.match(handle.renderSection(), /the build uses tsc/)
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('if any memory tool registration fails, consolidation uses the direct path', async () => {
+  const handle = makeCtx({ llmReply: '{"actions":[{"op":"add","tier":"project","text":"the build uses tsc"}]}' })
+  // Refuse registration of just one of the six child tools.
+  const originalGet = handle.ctx.get.bind(handle.ctx)
+  handle.ctx.get = ((key: string) => {
+    if (key !== 'tools') return originalGet(key)
+    const tools = originalGet(key) as { register: (definition: { name: string }) => () => void }
+    return {
+      register: (definition: { name: string }) => {
+        if (definition.name === 'memory_status') throw new Error('registry refused')
+        return tools.register(definition)
+      },
+    }
+  }) as typeof handle.ctx.get
+  const started = await start(handle)
+  try {
+    handle.emitSession('session-1', routeEvent('deepseek-official', 'deepseek-flash'))
+    handle.emitSession('session-1', userEvent('记住我们的构建用 tsc', 1))
+    handle.emitSession('session-1', assistantEvent('好。', 2))
+    handle.emitStatus('session-1')
+    await settle()
+    assert.equal(handle.childCalls.length, 0)
+    assert.ok(handle.warns.some(message => /not every memory tool registered/.test(message)))
+    assert.match(handle.renderSection(), /the build uses tsc/)
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('two sessions with different project directories inject and write their own project memory', async () => {
+  const handle = makeCtx()
+  const started = await start(handle)
+  try {
+    const dirA = join(handle.root, 'project-a')
+    const dirB = join(handle.root, 'project-b')
+    const add = handle.registered.find(tool => (tool as { name: string }).name === 'memory_add') as unknown as {
+      execute: (args: Record<string, unknown>, exec: unknown) => Promise<string>
+    }
+    const ctxA = { agent: { id: 'session-a', session: { header: { cwd: dirA } } } }
+    const ctxB = { agent: { id: 'session-b', session: { header: { cwd: dirB } } } }
+    await add.execute({ text: 'PROJECT_A_FACT', tier: 'project' }, ctxA)
+    await add.execute({ text: 'PROJECT_B_FACT', tier: 'project' }, ctxB)
+
+    const sectionA = handle.renderSection({ session: { id: 'session-a', header: { cwd: dirA } } })
+    const sectionB = handle.renderSection({ session: { id: 'session-b', header: { cwd: dirB } } })
+    assert.match(sectionA, /PROJECT_A_FACT/)
+    assert.doesNotMatch(sectionA, /PROJECT_B_FACT/)
+    assert.match(sectionB, /PROJECT_B_FACT/)
+    assert.doesNotMatch(sectionB, /PROJECT_A_FACT/)
+
+    // Writing to A again after B's write must not trip MEMORY_STORE_STALE.
+    await add.execute({ text: 'PROJECT_A_SECOND', tier: 'project' }, ctxA)
+    assert.match(handle.renderSection({ session: { id: 'session-a', header: { cwd: dirA } } }), /PROJECT_A_SECOND/)
   } finally { started.restore(); started.dispose(); handle.cleanup() }
 })

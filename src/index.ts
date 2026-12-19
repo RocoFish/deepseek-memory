@@ -4,34 +4,15 @@
  * Shape follows the harness convention for a namespace plugin: named `name`,
  * `inject`, and `apply` exports, no default export.
  *
- * ## `inject` is not an optional-dependency declaration
+ * ## `inject` is a hard dependency list in Cordis
  *
- * `inject` is what makes the Cordis service registry reachable from this
- * context. With an empty list the plugin still loads and `apply` still runs — but
- * `ctx.get(name)` returns `undefined` for *every* service, and reading one as a
- * property throws `cannot get property "tools" without inject`. A plugin in that
- * state looks perfectly healthy (the plugin manager reports it running) while
- * doing nothing at all, because every guarded lookup takes its "service absent"
- * path.
- *
- * That is exactly what an empty `inject` cost this plugin: the prompt section was
- * never registered and no tool was ever registered, silently, in every
- * deployment. Measured on a real harness with a probe plugin:
- *
- * | `inject` | `ctx.get('tools')` |
- * |---|---|
- * | `[]` | `undefined` |
- * | `['tools', 'systemPrompt']` | the registry, with `register` callable |
- *
- * So the two services this plugin exists to use are injected. Everything else is
- * genuinely optional and is still resolved at point of use, because a service
- * absent from a deployment must degrade the plugin rather than prevent it from
- * starting:
- *
- * | service | absent |
- * |---|---|
- * | `llm` | no after-turn consolidation; injection and tools still work |
- * | `subagents` | consolidation falls back to a direct model request |
+ * In Cordis 4.2.1 `inject` names services the plugin *requires*: while any is
+ * unavailable the plugin does not load at all. `ctx.get(name)`, by contrast,
+ * reads a service without an inject requirement. Since this plugin is designed
+ * to degrade (injection-only without tools, tools-only without systemPrompt,
+ * fallback without subagents), it declares no hard inject dependencies and
+ * resolves every service through guarded `ctx.get` lookups. Missing services
+ * therefore produce the documented degradation instead of preventing load.
  *
  * @module deepseek-memory
  */
@@ -54,7 +35,7 @@ import { resolveEffective } from './scope.ts'
 import { maybeAutoSnapshot } from './snapshot.ts'
 import { MemoryRuntime } from './runtime.ts'
 import { MemoryError, type MemoryEntry, type MemoryTier } from './store.ts'
-import { canNarrowChildren, narrowConsolidatorChild, type ChildRegistry, type SubagentConsolidator } from './subagent.ts'
+import { canNarrowChildren, MEMORY_TOOL_NAMES, narrowConsolidatorChild, type ChildRegistry, type SubagentConsolidator } from './subagent.ts'
 import { createMemoryTools } from './tools.ts'
 
 /** Environment variable naming the harness home that holds the user tier. */
@@ -76,7 +57,7 @@ export const name = 'memory'
  * services it exists to use are named; `llm` and `subagents` stay optional and
  * are resolved at point of use so their absence degrades rather than disables.
  */
-export const inject: string[] = ['tools', 'systemPrompt']
+export const inject: string[] = []
 
 /** Per-session turn capture, accumulated from `session/event`. */
 interface TurnState {
@@ -102,6 +83,12 @@ interface TurnState {
   consumed: boolean
   /** Whether a consolidation is in flight, so one session cannot stack runs. */
   running: boolean
+  /** A closed turn arrived while a run was in flight and must be reconsidered. */
+  pending: boolean
+  /** The session's recorded project directory. */
+  cwd: string | undefined
+  /** Latest live agent for this session, used when a pending turn is retried. */
+  agent: Agent | undefined
   /** The session's own model route, learned from its logged request headers. */
   route: { provider: string; model: string } | undefined
 }
@@ -135,10 +122,33 @@ function eventText(event: unknown): { role: 'user' | 'assistant'; text: string }
     return text === '' ? undefined : { role: 'user', text }
   }
   if (typed.type === 'assistant/message') {
+    // A cancelled turn finalizes a partial prefix with `interrupted: true`.
+    // That half-reply is not a settled fact and must not be consolidated.
+    if ((data as { interrupted?: unknown }).interrupted === true) return undefined
     const text = textBlocks(data.message?.content)
     return text === '' ? undefined : { role: 'assistant', text }
   }
   return undefined
+}
+
+/** Whether a session header classifies this session as a subagent child. */
+function isSubagentSession(session: unknown): boolean {
+  if (session === null || typeof session !== 'object') return false
+  const header = (session as { header?: { origin?: unknown } }).header
+  return header?.origin === 'subagent'
+}
+
+/** Whether an agent's session is a subagent child. */
+function isSubagentAgent(agent: unknown): boolean {
+  if (agent === null || typeof agent !== 'object') return false
+  const session = (agent as { session?: unknown }).session
+  return isSubagentSession(session)
+}
+
+/** The project directory recorded on an agent's session, when present. */
+function readAgentCwd(agent: unknown): string | undefined {
+  if (agent === null || typeof agent !== 'object') return undefined
+  return readSessionCwd((agent as { session?: unknown }).session)
 }
 
 /**
@@ -206,25 +216,21 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
    * refusals should cost the plugin its other capabilities — or, worse, escape
    * into the shell's plugin load.
    */
-  const register = (what: string, step: () => unknown): void => {
+  const register = (what: string, step: () => unknown): boolean => {
     try {
       step()
+      return true
     } catch (error) {
       warn(`${what} could not be registered: ${error instanceof Error ? error.message : String(error)}`)
+      return false
     }
   }
 
-  /**
-   * The project directory, once a session has told us what it is.
-   *
-   * Read through a getter rather than captured at `apply` time: the session's own
-   * recorded `cwd` is the authoritative value (see {@link resolveCwd}), and it
-   * only becomes known when a session event arrives.
-   */
-  let projectDir = resolveCwd(safeGet)
+  /** Host-provided project directory; sessions supply their own header cwd per operation. */
+  const hostCwd = resolveCwd(safeGet)
 
   const homeResolution = resolveDshHome(safeGet)
-  const runtime = new MemoryRuntime(config, homeResolution.home, () => projectDir)
+  const runtime = new MemoryRuntime(config, homeResolution.home, () => hostCwd)
 
   // Slow-drift safety net: a daily snapshot when none exists today, a weekly
   // when none exists this week. Runs at load, never blocks it: snapshot trouble
@@ -238,6 +244,9 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
 
   const turns = new Map<string, TurnState>()
   let disposed = false
+  const lifetime = new AbortController()
+  /** Ids reserved for consolidation children, kept until the child run settles. */
+  const consolidatorIds = new Set<string>()
 
   /**
    * Consolidation children currently being started, keyed by the child id we
@@ -253,11 +262,15 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
       const id = randomUUID()
       const record = { narrowed: false }
       pendingChildren.set(id, record)
+      consolidatorIds.add(id)
       return {
         id,
         markNarrowed: () => { record.narrowed = true },
         isNarrowed: () => record.narrowed,
-        release: () => { pendingChildren.delete(id) },
+        release: () => {
+          pendingChildren.delete(id)
+          consolidatorIds.delete(id)
+        },
       }
     },
   }
@@ -265,7 +278,18 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
   const turnState = (sessionId: string): TurnState => {
     const existing = turns.get(sessionId)
     if (existing !== undefined) return existing
-    const created: TurnState = { user: [], assistant: [], turnsSinceRun: 0, hasRun: false, consumed: false, running: false, route: undefined }
+    const created: TurnState = {
+      user: [],
+      assistant: [],
+      turnsSinceRun: 0,
+      hasRun: false,
+      consumed: false,
+      running: false,
+      pending: false,
+      cwd: undefined,
+      agent: undefined,
+      route: undefined,
+    }
     turns.set(sessionId, created)
     return created
   }
@@ -283,10 +307,13 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
       name: MEMORY_SECTION,
       order: MEMORY_SECTION_ORDER,
       interpolate: false,
-      text: () => {
+      text: (context?: { session?: { id?: unknown; header?: { cwd?: unknown } } }) => {
         if (disposed) return ''
         try {
-          const stores = runtime.stores()
+          const sessionId = typeof context?.session?.id === 'string' ? context.session.id : undefined
+          const fromSession = readSessionCwd(context?.session)
+          const projectDir = fromSession ?? (sessionId === undefined ? undefined : turns.get(sessionId)?.cwd) ?? hostCwd
+          const stores = runtime.stores(projectDir)
           // Resolve scope precedence before rendering: when the same (subject,
           // key) exists in several layers, the project value wins and the
           // shadowed copies are not injected as if they were separate facts.
@@ -317,45 +344,54 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
   /* ----------------------------------------------------------------- tools */
 
   const tools = safeGet<{ register(definition: unknown): () => void }>('tools')
+  const registeredToolNames = new Set<string>()
   if (config.tools && (tools === undefined || tools === null)) {
     warn('tools service is absent: memory tools are not registered')
   } else if (config.tools && tools !== undefined && tools !== null) {
     // Registration is per tool and independently contained: a registry that
-    // refuses one definition must not cost the plugin its other five. A failure
+    // refuses one definition must not cost the plugin its other tools. A failure
     // here also must not stop injection, which needs no tool registry.
     try {
       const definitions = createMemoryTools(runtime, {
         homeSource: homeResolution.source,
         home: homeResolution.home,
-        projectDir: projectDir,
+        projectDir: hostCwd,
       })
       for (const definition of definitions) {
-        register(`tool ${definition.name}`, () => ctx.effect(
+        const ok = register(`tool ${definition.name}`, () => ctx.effect(
           () => tools.register(definition),
           `deepseek-memory: tool ${definition.name}`,
         ))
+        if (ok) registeredToolNames.add(definition.name)
       }
-      log(`registered ${definitions.length} memory tool(s)`)
+      log(`registered ${registeredToolNames.size} memory tool(s)`)
     } catch (error: unknown) {
       warn(`memory tools could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
     }
+  }
+  const childToolsReady = config.tools && MEMORY_TOOL_NAMES.every(name => registeredToolNames.has(name))
+  if (config.consolidation !== 'off' && config.tools && !childToolsReady) {
+    warn('not every memory tool registered; consolidation will use the direct model path instead of a child agent')
   }
 
   /* -------------------------------------------------------- turn lifecycle */
 
   register('session listener', () => ctx.on('session/event', (...args: unknown[]) => {
     if (disposed) return
-    const [session, event] = args as [{ id?: unknown } | undefined, unknown]
+    const [session, event] = args as [{ id?: unknown; header?: { cwd?: unknown } } | undefined, unknown]
     const sessionId = typeof session?.id === 'string' ? session.id : undefined
     if (sessionId === undefined) return
-    // The session's own recorded project directory, which is the only source that
-    // survives every way a host can be launched. See `resolveCwd`.
-    const sessionCwd = readSessionCwd(session)
-    if (sessionCwd !== undefined && sessionCwd !== projectDir) {
-      log(`project memory tier now tracks ${sessionCwd}`)
-      projectDir = sessionCwd
-    }
+    // Never capture our own consolidation child's turn: its prompt contains the
+    // parent transcript, so treating it as a normal turn would recursively start
+    // another consolidator. The id check covers the reservation lifetime and the
+    // header check covers subagent sessions from other sources.
+    if (consolidatorIds.has(sessionId) || isSubagentSession(session)) return
     const state = turnState(sessionId)
+    const sessionCwd = readSessionCwd(session)
+    if (sessionCwd !== undefined && sessionCwd !== state.cwd) {
+      state.cwd = sessionCwd
+      log(`session ${sessionId} project memory tier tracks ${sessionCwd}`)
+    }
     const route = routeFromEvent(event)
     if (route !== undefined) {
       state.route = route
@@ -365,8 +401,8 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
     if (contribution === undefined) return
     if (contribution.role === 'user') {
       // A new user message opens a turn: fold the previous turn's capture away
-      // rather than letting it grow without bound.
-      if (state.user.length > 0 && state.assistant.length > 0) {
+      // whenever any user text exists, even if the assistant produced none.
+      if (state.user.length > 0) {
         state.turnsSinceRun += 1
         state.user = []
         state.assistant = []
@@ -385,13 +421,27 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
 
   const subagents = safeGet<SubagentConsolidator>('subagents')
   if (config.consolidation !== 'off' && subagents === undefined) {
-    warn('subagents service is absent: consolidation falls back to a direct model request')
+    warn('subagents service is absent: consolidation falls back to a direct model request (when a model route is configured or learned)')
   }
   // A host that exposes neither `startActivation()` (DSH 0.3) nor the legacy
-  // `start()` cannot run a narrowed child; say so once at load and use the
-  // tool-less direct model path instead.
-  if (config.consolidation !== 'off' && subagents !== undefined && !canNarrowChildren(subagents)) {
-    warn('this DSH build exposes no subagent start entry point this plugin can narrow; consolidation uses the direct model path')
+  // `start()`, or whose configured provider is non-local, cannot run a narrowed
+  // child; say so once at load and use the tool-less direct model path instead.
+  const providerCanRunChild = subagents !== undefined
+    && canNarrowChildren(subagents, config.consolidationSubagentProvider)
+  if (config.consolidation !== 'off' && subagents !== undefined && !providerCanRunChild) {
+    warn(`subagent provider "${config.consolidationSubagentProvider}" is unavailable or not a local continuable provider; consolidation uses the direct model path (when a model route is configured or learned)`)
+  }
+  const fallbackWillBeUsed = !providerCanRunChild || !childToolsReady
+  if (config.consolidation !== 'off' && fallbackWillBeUsed && llm !== undefined && config.consolidationRouteProvider === undefined) {
+    warn('no explicit consolidation model route is configured; the direct path requires a session request route to be learned first')
+  }
+
+  let childUnavailableProvider: string | undefined
+  const childEligible = (): boolean => {
+    if (config.consolidation === 'off' || !childToolsReady) return false
+    if (subagents === undefined) return false
+    if (childUnavailableProvider === config.consolidationSubagentProvider) return false
+    return canNarrowChildren(subagents, config.consolidationSubagentProvider)
   }
 
   // Narrow the plugin's own consolidation child before publication completes.
@@ -399,30 +449,39 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
   // rejects child creation (fail closed) rather than running un-narrowed.
   register('agent-created listener', () => ctx.on('agent/created', (...args: unknown[]): undefined => {
     if (disposed) return undefined
-    const [payload] = args as [{ agent?: { id?: unknown; ctx?: unknown } } | undefined]
+    const [payload] = args as [{ agent?: { id?: unknown; ctx?: unknown; session?: { header?: { cwd?: unknown } } } } | undefined]
     const agent = payload?.agent
     const id = typeof agent?.id === 'string' ? agent.id : undefined
     if (agent === undefined || id === undefined) return undefined
     const record = pendingChildren.get(id)
-    if (record === undefined) return undefined
-    narrowConsolidatorChild(agent)
-    record.narrowed = true
+    if (record !== undefined) {
+      narrowConsolidatorChild(agent)
+      record.narrowed = true
+      return undefined
+    }
+    const existing = turns.get(id)
+    if (existing !== undefined) {
+      const cwd = readAgentCwd(agent)
+      if (cwd !== undefined) existing.cwd = cwd
+      existing.agent = agent as Agent
+    }
     return undefined
   }))
 
-  // `agent/status` -> idle is an emit, so this listener is never awaited: the
-  // turn is already closed and the next one is not waiting on memory work.
-  register('status listener', () => ctx.on('agent/status', (...args: unknown[]) => {
+  register('agent-disposed listener', () => ctx.on('agent/disposed', (...args: unknown[]) => {
+    const [payload] = args as [{ agent?: { id?: unknown } } | undefined]
+    const id = payload?.agent?.id
+    if (typeof id === 'string') turns.delete(id)
+  }))
+
+  const maybeConsolidate = (sessionId: string, agent: Agent | undefined): void => {
     if (disposed) return
-    const [payload] = args as [{ agent?: { id?: unknown }; status?: unknown } | undefined]
-    // DSH 0.3 emits agent/status on both idle -> running and running -> idle.
-    // Consolidate only after the turn has closed; ignore running transitions.
-    if (payload?.status !== undefined && payload.status !== 'idle') return
-    const agent = payload?.agent
-    const sessionId = typeof agent?.id === 'string' ? agent.id : undefined
-    if (sessionId === undefined) return
     const turn = turns.get(sessionId)
-    if (turn === undefined || turn.running) return
+    if (turn === undefined) return
+    if (turn.running) {
+      if (turn.user.length > 0 && !turn.consumed) turn.pending = true
+      return
+    }
     if (turn.user.length === 0 || turn.consumed) return
     // The first run is allowed to happen immediately; after that, at least
     // `minTurnsBetweenRuns` closed turns must pass between two runs. Counting
@@ -431,13 +490,14 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
     if (turn.hasRun && turn.turnsSinceRun < config.minTurnsBetweenRuns) return
 
     const capture: TurnCapture = { userTexts: [...turn.user], assistantTexts: [...turn.assistant] }
-    // The capture is folded away only by the next turn's opening user message;
-    // this flag just records that consolidation already saw it.
     turn.consumed = true
     turn.running = true
     turn.hasRun = true
     turn.turnsSinceRun = 0
+    if (agent !== undefined) turn.agent = agent
+    const projectDir = turn.cwd ?? readAgentCwd(agent) ?? hostCwd
 
+    const useChild = childEligible() && agent !== undefined && subagents !== undefined
     void consolidateTurn({
       runtime,
       config,
@@ -450,13 +510,16 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
         texts.map(text => createMemoryUserMessage(text)),
       log,
       warn,
-      // Present only when the deployment mounts a subagent provider; the
-      // consolidator degrades to a direct model request without one.
-      ...(agent !== undefined && config.tools && canNarrowChildren(subagents) ? {
+      signal: lifetime.signal,
+      projectDir,
+      onChildUnavailable: () => { childUnavailableProvider = config.consolidationSubagentProvider },
+      // Present only when the deployment mounts a usable subagent provider and
+      // all memory tools registered; otherwise use the direct model path.
+      ...(useChild ? {
         child: {
-          subagents,
+          subagents: subagents!,
           provider: config.consolidationSubagentProvider,
-          parent: agent as Agent,
+          parent: agent!,
           timeoutMs: config.consolidationTimeoutMs,
           registry: childRegistry,
         },
@@ -465,15 +528,49 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
       .catch((error: unknown) => {
         warn(`consolidation crashed: ${error instanceof Error ? error.message : String(error)}`)
       })
-      .finally(() => { turn.running = false })
+      .finally(() => {
+        turn.running = false
+        if (disposed) return
+        if (turn.pending) {
+          turn.pending = false
+          maybeConsolidate(sessionId, turn.agent ?? agent)
+        }
+      })
+  }
+
+  // `agent/status` -> idle is an emit, so this listener is never awaited: the
+  // turn is already closed and the next one is not waiting on memory work.
+  register('status listener', () => ctx.on('agent/status', (...args: unknown[]) => {
+    if (disposed) return
+    try {
+      const [payload] = args as [{ agent?: { id?: unknown }; status?: unknown } | undefined]
+      // DSH 0.3 emits agent/status on both idle -> running and running -> idle.
+      // Consolidate only after the turn has closed; ignore running transitions.
+      if (payload?.status !== undefined && payload.status !== 'idle') return
+      const agent = payload?.agent as Agent | undefined
+      const sessionId = typeof agent?.id === 'string' ? agent.id : undefined
+      if (agent === undefined || sessionId === undefined) return
+      if (consolidatorIds.has(sessionId) || isSubagentAgent(agent)) return
+      const turn = turns.get(sessionId)
+      if (turn === undefined) return
+      turn.agent = agent
+      const cwd = readAgentCwd(agent)
+      if (cwd !== undefined && turn.cwd === undefined) turn.cwd = cwd
+      maybeConsolidate(sessionId, agent)
+    } catch (error) {
+      warn(`consolidation trigger failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }))
 
-  log(`loaded (project=${runtime.enabledTiers().includes('project')}, user=${runtime.enabledTiers().includes('user')}, consolidation=${config.consolidation})`)
+  log(`loaded (project=${runtime.enabledTiers(hostCwd).includes('project')}, user=${runtime.enabledTiers(hostCwd).includes('user')}, consolidation=${config.consolidation})`)
 
   return () => {
     disposed = true
+    lifetime.abort()
     turns.clear()
     pendingChildren.clear()
+    consolidatorIds.clear()
+    runtime.disarmAllMutationBudgets()
   }
 }
 
@@ -534,9 +631,9 @@ export function resolveHomeFromEnv(
   // The app publishes where its profile lives: `<home>/profiles/<name>`, so the
   // harness home is two levels up, not one.
   const profileDir = env['DSH_PROFILE_DIR']
-  if (typeof profileDir === 'string' && profileDir.trim() !== '') {
-    const parent = dirname(dirname(profileDir))
-    if (parent !== '' && parent !== profileDir) return { home: parent, source: 'DSH_PROFILE_DIR parent' }
+  if (typeof profileDir === 'string' && profileDir.trim() !== '' && isAbsolute(profileDir.trim())) {
+    const parent = dirname(dirname(profileDir.trim()))
+    if (parent !== '' && parent !== profileDir.trim()) return { home: parent, source: 'DSH_PROFILE_DIR parent' }
   }
   // Windows-only variables. They are not expected on POSIX, but when they do
   // appear there (Wine, a cross-compiled host, a manually exported shell),

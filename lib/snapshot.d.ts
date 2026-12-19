@@ -37,9 +37,9 @@ export interface SnapshotMeta {
  * tier exists, otherwise the project tier's. Both capture targets stay
  * outside this directory, so a snapshot can never recursively contain itself.
  */
-export declare function snapshotBaseDir(runtime: MemoryRuntime): string;
+export declare function snapshotBaseDir(runtime: MemoryRuntime, projectDir?: string | null): string;
 /** Every enabled tier's on-disk store file, keyed by tier. */
-export declare function readCurrentStores(runtime: MemoryRuntime): Partial<Record<MemoryTier, StoreFile>>;
+export declare function readCurrentStores(runtime: MemoryRuntime, projectDir?: string | null): Partial<Record<MemoryTier, StoreFile>>;
 /**
  * Create one snapshot of the whole library as it exists on disk right now.
  *
@@ -48,16 +48,16 @@ export declare function readCurrentStores(runtime: MemoryRuntime): Partial<Recor
  * than snapshotted empty — restoring an empty snapshot would look like data
  * loss and be hard to distinguish from the real thing.
  */
-export declare function createSnapshot(runtime: MemoryRuntime, kind: SnapshotKind, trigger: string, now?: number): SnapshotMeta;
+export declare function createSnapshot(runtime: MemoryRuntime, kind: SnapshotKind, trigger: string, now?: number, projectDir?: string | null): SnapshotMeta;
 /** Every snapshot, newest first. A missing directory is an empty list, not an error. */
-export declare function listSnapshots(runtime: MemoryRuntime): SnapshotMeta[];
+export declare function listSnapshots(runtime: MemoryRuntime, projectDir?: string | null): SnapshotMeta[];
 /** Load and validate one snapshot by id. */
-export declare function loadSnapshot(runtime: MemoryRuntime, id: string): SnapshotFile;
+export declare function loadSnapshot(runtime: MemoryRuntime, id: string, projectDir?: string | null): SnapshotFile;
 /**
  * Enforce per-kind retention, oldest first. Failures are swallowed: pruning
  * is hygiene, and losing hygiene must never lose the snapshots themselves.
  */
-export declare function pruneSnapshots(runtime: MemoryRuntime): void;
+export declare function pruneSnapshots(runtime: MemoryRuntime, projectDir?: string | null): void;
 /**
  * The slow-drift safety net: a daily snapshot when none exists today, a
  * weekly when none exists this ISO week.
@@ -66,4 +66,4 @@ export declare function pruneSnapshots(runtime: MemoryRuntime): void;
  * store changes so little that finer timing buys nothing. Failures are the
  * caller's to log; a snapshot hiccup must never stop the plugin from loading.
  */
-export declare function maybeAutoSnapshot(runtime: MemoryRuntime, now?: number): SnapshotMeta[];
+export declare function maybeAutoSnapshot(runtime: MemoryRuntime, now?: number, projectDir?: string | null): SnapshotMeta[];

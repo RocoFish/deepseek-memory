@@ -38,6 +38,12 @@ export interface GateInput {
     readonly assistantText?: string;
 }
 /**
+ * Minimum signal weight required to run consolidation. User-side signals start
+ * at 40; assistant-only signals are discounted to 12 or less, so assistant
+ * prose alone can never trigger a run.
+ */
+export declare const MIN_RUN_WEIGHT = 40;
+/**
  * Evaluate one closed turn.
  *
  * @param input - the turn's user messages and optional assistant text.
