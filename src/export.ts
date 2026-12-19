@@ -533,6 +533,14 @@ export function verifyExport(dir: string, root?: string): { ok: boolean; missing
     if (dirStat !== undefined && (dirStat.isSymbolicLink() || !dirStat.isDirectory())) {
       return { ok: false, missing: ['destination is not a real directory'], mismatched: [], truncated: false }
     }
+    try {
+      assertNoSymlinkAncestors(dir)
+    } catch (error) {
+      if (error instanceof MemoryError) {
+        return { ok: false, missing: ['destination path contains a symbolic link or is not a real directory'], mismatched: [], truncated: false }
+      }
+      throw error
+    }
   }
   const manifestPath = join(dir, 'MANIFEST.json')
   const manifestStat = lstatSync(manifestPath, { throwIfNoEntry: false })
@@ -597,7 +605,7 @@ export function verifyExport(dir: string, root?: string): { ok: boolean; missing
     }
     const data = readFileSync(resolvedFile)
     if (data.length !== entry.bytes) mismatched.push(entry.path)
-    if (sha256Hex(data) !== entry.sha256 && !mismatched.includes(entry.path)) mismatched.push(entry.path)
+    if (sha256Hex(data) !== entry.sha256.toLowerCase() && !mismatched.includes(entry.path)) mismatched.push(entry.path)
   }
   // A bundle that gained files the manifest never signed is also dishonest.
   // The walk is bounded: verify is a model-reachable path, so a huge or deep
@@ -622,6 +630,12 @@ export function verifyExport(dir: string, root?: string): { ok: boolean; missing
           continue
         }
         walk(child, depth + 1)
+        continue
+      }
+      if (!item.isFile()) {
+        // FIFOs, sockets, and device nodes are not export members; flag them
+        // rather than treating them as ordinary unsigned files.
+        missing.push(`unsafe:${child}`)
         continue
       }
       if (onDisk.size >= 4096) {

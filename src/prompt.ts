@@ -117,20 +117,20 @@ export function renderMemory(tiers: readonly TierView[], budgetChars: number): R
   }
 
   const textOf = new Map<MemoryEntry, string>()
-  const costOf = new Map<string, number>()
+  const costOf = new Map<MemoryEntry, number>()
   for (const item of candidates) {
     for (const entry of item.entries) {
       // Defense in depth at the render boundary: even an entry that reached the
       // store without write/load normalization cannot forge the wrapper tags.
       const text = sanitizeUntrusted(entry.text)
       textOf.set(entry, text)
-      costOf.set(`${item.view.tier}\u0000${entry.id}`, codePointLength(`- ${text}`) + 1)
+      costOf.set(entry, codePointLength(`- ${text}`) + 1)
     }
   }
   const used = new Map<MemoryTier, number>(candidates.map(item => [item.view.tier, 0]))
 
   const trySelect = (tier: MemoryTier, entry: MemoryEntry, cap: number): boolean => {
-    const cost = costOf.get(`${tier}\u0000${entry.id}`) ?? 0
+    const cost = costOf.get(entry) ?? 0
     if ((used.get(tier) ?? 0) + cost > cap) return false
     selected.get(tier)!.push(entry)
     used.set(tier, (used.get(tier) ?? 0) + cost)
@@ -172,7 +172,7 @@ export function renderMemory(tiers: readonly TierView[], budgetChars: number): R
       const bucket = selected.get(candidates[i]!.view.tier)!
       if (bucket.length > 0) {
         const entry = bucket.pop()!
-        used.set(candidates[i]!.view.tier, (used.get(candidates[i]!.view.tier) ?? 0) - (costOf.get(`${candidates[i]!.view.tier}\u0000${entry.id}`) ?? 0))
+        used.set(candidates[i]!.view.tier, (used.get(candidates[i]!.view.tier) ?? 0) - (costOf.get(entry) ?? 0))
         removed = true
       }
     }
