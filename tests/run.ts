@@ -28,6 +28,7 @@ import './wiring.test.ts'
 import './define.test.ts'
 // How the harness home is located, which decides whether the user tier exists.
 import './home.test.ts'
+import './message.test.ts'
 // Last, because it asserts on the built `lib/` output rather than on sources.
 import './packaging.test.ts'
 

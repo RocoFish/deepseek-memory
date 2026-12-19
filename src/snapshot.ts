@@ -18,7 +18,7 @@
  * @module deepseek-memory/snapshot
  */
 import { randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, sep } from 'node:path'
 import type { MemoryRuntime } from './runtime.ts'
 import type { MemoryTier, StoreFile } from './store.ts'
@@ -106,18 +106,33 @@ export function snapshotBaseDir(runtime: MemoryRuntime, projectDir?: string | nu
 function snapshotDir(runtime: MemoryRuntime, projectDir?: string | null): string {
   const base = snapshotBaseDir(runtime, projectDir)
   const dir = join(base, SNAPSHOT_DIR)
-  if (existsSync(dir)) {
-    const stat = lstatSync(dir)
+  // lstat, not existsSync: a dangling symlink reports existsSync=false but is
+  // still a link that must be refused before a later mkdir/write can follow it.
+  const stat = lstatSync(dir, { throwIfNoEntry: false })
+  if (stat !== undefined) {
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new MemoryError(
+        `the snapshots directory at ${dir} is a symlink or not a real directory. Refusing to read or write snapshots outside the tier directory; remove the symlink or point it back inside.`,
+        'MEMORY_STORE_ESCAPE',
+      )
+    }
     const resolvedBase = realpathSync(base)
     const resolvedDir = realpathSync(dir)
-    if (stat.isSymbolicLink() || !stat.isDirectory() || resolvedDir !== join(resolvedBase, SNAPSHOT_DIR)) {
+    if (resolvedDir !== join(resolvedBase, SNAPSHOT_DIR)) {
       throw new MemoryError(
-        `the snapshots directory at ${dir} is a symlink or resolves to ${resolvedDir}, which is outside ${resolvedBase}. Refusing to read or write snapshots outside the tier directory; remove the symlink or point it back inside.`,
+        `the snapshots directory at ${dir} resolves to ${resolvedDir}, which is outside ${resolvedBase}. Refusing to read or write snapshots outside the tier directory; remove the symlink or point it back inside.`,
         'MEMORY_STORE_ESCAPE',
       )
     }
   }
   return dir
+}
+
+/** Snapshot kinds accepted in metadata and files. */
+const SNAPSHOT_KINDS: ReadonlySet<string> = new Set(['pre-op', 'pre-restore', 'daily', 'weekly', 'manual'])
+
+function isSnapshotKind(value: unknown): value is SnapshotKind {
+  return typeof value === 'string' && SNAPSHOT_KINDS.has(value)
 }
 
 /** Read the current on-disk store file for one tier, when it exists and parses. */
@@ -185,13 +200,16 @@ export function createSnapshot(
     try { rmSync(temp, { force: true }) } catch { /* nothing left to clean */ }
     throw error
   }
-  // Clean temp files left by crashed snapshot writers.
+  // Clean temp files left by crashed snapshot writers. Only regular files are
+  // considered; a planted symlink is skipped and never followed or removed.
   try {
     for (const name of readdirSync(dir)) {
       if (!name.includes('.tmp-')) continue
       const path = join(dir, name)
       try {
-        if (Date.now() - statSync(path).mtimeMs > 3_600_000) rmSync(path, { force: true })
+        const stat = lstatSync(path, { throwIfNoEntry: false })
+        if (stat === undefined || stat.isSymbolicLink() || !stat.isFile()) continue
+        if (Date.now() - stat.mtimeMs > 3_600_000) rmSync(path, { force: true })
       } catch { /* already gone */ }
     }
   } catch { /* best effort */ }
@@ -202,19 +220,25 @@ export function createSnapshot(
 /** Every snapshot, newest first. A missing directory is an empty list, not an error. */
 export function listSnapshots(runtime: MemoryRuntime, projectDir?: string | null): SnapshotMeta[] {
   const dir = snapshotDir(runtime, projectDir)
-  if (!existsSync(dir)) return []
+  if (lstatSync(dir, { throwIfNoEntry: false }) === undefined) return []
   const metas: SnapshotMeta[] = []
   for (const name of readdirSync(dir)) {
     if (!name.endsWith('.json')) continue
+    const file = join(dir, name)
+    const stat = lstatSync(file, { throwIfNoEntry: false })
+    if (stat === undefined || stat.isSymbolicLink() || !stat.isFile()) continue
     try {
-      const parsed = JSON.parse(readFileSync(join(dir, name), 'utf8')) as Partial<SnapshotFile>
-      if (typeof parsed.id !== 'string' || typeof parsed.kind !== 'string' || typeof parsed.createdAt !== 'number') continue
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<SnapshotFile>
+      if (typeof parsed.id !== 'string' || parsed.id !== name.slice(0, -5)
+        || !isSnapshotKind(parsed.kind)
+        || typeof parsed.trigger !== 'string'
+        || typeof parsed.createdAt !== 'number' || !Number.isFinite(parsed.createdAt)) continue
       metas.push({
         id: parsed.id,
-        kind: parsed.kind as SnapshotKind,
-        trigger: typeof parsed.trigger === 'string' ? parsed.trigger : 'unknown',
+        kind: parsed.kind,
+        trigger: parsed.trigger,
         createdAt: parsed.createdAt,
-        file: join(dir, name),
+        file,
       })
     } catch { /* a half-written snapshot is skipped, not fatal */ }
   }
@@ -229,22 +253,34 @@ export function loadSnapshot(runtime: MemoryRuntime, id: string, projectDir?: st
   }
   const dir = snapshotDir(runtime, projectDir)
   const file = join(dir, `${id}.json`)
-  if (!existsSync(file)) {
+  const fileStat = lstatSync(file, { throwIfNoEntry: false })
+  if (fileStat === undefined) {
     throw new MemoryError(`there is no snapshot with id ${id}. Call memory_snapshot with action "list" to see the ids.`, 'MEMORY_SNAPSHOT_NOT_FOUND')
   }
   // Belt to the regex's suspenders: the id pattern excludes separators, but a
   // symlink swapped into the snapshots directory after the tier location was
-  // validated could still redirect the read. Restore feeds a snapshot's
-  // entries into the store, so the on-disk path is re-resolved and must sit
-  // inside the real snapshots directory — the same symlink discipline the
-  // store itself keeps on every commit.
+  // validated could still redirect the read. Refuse the link itself before any
+  // read, then re-check the resolved path sits inside the snapshots directory.
+  if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+    throw new MemoryError(`snapshot at ${file} is a symlink or not a regular file and was not read.`, 'MEMORY_SNAPSHOT_MALFORMED')
+  }
   const resolvedFile = realpathSync(file)
   if (!resolvedFile.startsWith(realpathSync(dir) + sep)) {
     throw new MemoryError(`snapshot at ${file} resolves outside the snapshots directory and was not read.`, 'MEMORY_SNAPSHOT_MALFORMED')
   }
-  const parsed = JSON.parse(readFileSync(resolvedFile, 'utf8')) as Partial<SnapshotFile>
+  let parsed: Partial<SnapshotFile>
+  try {
+    parsed = JSON.parse(readFileSync(resolvedFile, 'utf8')) as Partial<SnapshotFile>
+  } catch (error) {
+    throw new MemoryError(
+      `snapshot at ${file} could not be parsed: ${error instanceof Error ? error.message : String(error)}`,
+      'MEMORY_SNAPSHOT_MALFORMED',
+    )
+  }
   if (parsed.snapshotVersion !== SNAPSHOT_FORMAT || typeof parsed.id !== 'string' || parsed.id !== id
-    || typeof parsed.createdAt !== 'number' || typeof parsed.tiers !== 'object' || parsed.tiers === null) {
+    || !isSnapshotKind(parsed.kind) || typeof parsed.trigger !== 'string'
+    || typeof parsed.createdAt !== 'number' || !Number.isFinite(parsed.createdAt)
+    || parsed.tiers === null || typeof parsed.tiers !== 'object' || Array.isArray(parsed.tiers)) {
     throw new MemoryError(`snapshot at ${file} is malformed or uses an unsupported format.`, 'MEMORY_SNAPSHOT_MALFORMED')
   }
   // Shell validation is not entry validation. A snapshot file can arrive
@@ -259,7 +295,7 @@ export function loadSnapshot(runtime: MemoryRuntime, id: string, projectDir?: st
     if (tierName !== 'user' && tierName !== 'project') {
       throw new MemoryError(`snapshot at ${file} carries an unknown tier "${tierName}".`, 'MEMORY_SNAPSHOT_MALFORMED')
     }
-    if (tierFile === null || typeof tierFile !== 'object' || !Array.isArray((tierFile as StoreFile).entries)) {
+    if (tierFile === null || typeof tierFile !== 'object' || Array.isArray(tierFile) || !Array.isArray((tierFile as StoreFile).entries)) {
       throw new MemoryError(`snapshot at ${file} holds no entries array for its ${tierName} tier.`, 'MEMORY_SNAPSHOT_MALFORMED')
     }
     const store = new MemoryStore(tierName, runtime.storeLimits())
@@ -270,8 +306,9 @@ export function loadSnapshot(runtime: MemoryRuntime, id: string, projectDir?: st
 }
 
 /**
- * Enforce per-kind retention, oldest first. Failures are swallowed: pruning
- * is hygiene, and losing hygiene must never lose the snapshots themselves.
+ * Enforce per-kind retention. `listSnapshots` returns newest first, so keep the
+ * leading `keep` entries and delete the oldest tail. Failures are swallowed:
+ * pruning is hygiene, and losing hygiene must never lose the snapshots themselves.
  */
 export function pruneSnapshots(runtime: MemoryRuntime, projectDir?: string | null): void {
   const metas = listSnapshots(runtime, projectDir)
@@ -284,7 +321,7 @@ export function pruneSnapshots(runtime: MemoryRuntime, projectDir?: string | nul
   for (const [kind, bucket] of byKind) {
     const keep = SNAPSHOT_RETENTION[kind]
     if (!Number.isFinite(keep) || bucket.length <= keep) continue
-    for (const meta of bucket.slice(0, bucket.length - keep)) {
+    for (const meta of bucket.slice(keep)) {
       try { rmSync(meta.file, { force: true }) } catch { /* already gone */ }
     }
   }

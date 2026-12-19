@@ -136,3 +136,29 @@ test('upsertRestored replaces by id or inserts, bypassing write validation for r
   assert.equal(store.size, 1)
   assert.equal(store.entries()[0]!.text, 'recovered and rewritten')
 })
+
+test('cross-tier cards sharing an id keep their own tier assignments', () => {
+  const projectEntry = { ...card({ scope: 'project', subject: 'shared', key: 'slot', text: 'project value' }), id: 'same-id' }
+  const userEntry = { ...card({ scope: 'personal-global', subject: 'shared', key: 'slot', text: 'user value' }), id: 'same-id' }
+  const view = buildArbitrationView([
+    { tier: 'project', entry: projectEntry },
+    { tier: 'user', entry: userEntry },
+  ])
+  assert.equal(view.groups.length, 1)
+  const cards = view.groups[0]!.cards
+  assert.equal(cards.find(card => card.entry === projectEntry)?.tier, 'project')
+  assert.equal(cards.find(card => card.entry === userEntry)?.tier, 'user')
+})
+
+test('a low-confidence card with the same id as a grouped card is still flagged', () => {
+  const grouped = { ...card({ scope: 'project', subject: 'known', key: 'slot', text: 'normal fact' }), id: 'dup-id' }
+  const hidden = {
+    ...card({ scope: 'personal-topic', subject: 'out-of-play', key: 'slot', text: 'weak personal guess', confidence: 'low' }),
+    id: 'dup-id',
+  }
+  const view = buildArbitrationView([
+    { tier: 'project', entry: grouped },
+    { tier: 'user', entry: hidden },
+  ])
+  assert.ok(view.flagged.some(item => item.entry === hidden && item.reason === 'low-confidence'))
+})

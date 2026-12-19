@@ -370,6 +370,36 @@ function isSafeBundlePath(path: string): boolean {
   return path.split('/').every(part => part !== '' && part !== '.' && part !== '..')
 }
 
+/** Check every existing component of a path for symlinks; missing components are allowed. */
+function assertNoSymlinkAncestors(target: string): void {
+  const resolved = resolve(target)
+  const chain: string[] = []
+  let current = resolved
+  for (;;) {
+    chain.unshift(current)
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  for (let index = 0; index < chain.length; index += 1) {
+    const component = chain[index]!
+    const stat = lstatSync(component, { throwIfNoEntry: false })
+    if (stat === undefined) break
+    if (stat.isSymbolicLink()) {
+      throw new MemoryError(
+        `export path ${resolved} contains a symbolic link at ${component}; refusing to follow it.`,
+        'MEMORY_EXPORT_DEST',
+      )
+    }
+    if (!stat.isDirectory()) {
+      throw new MemoryError(
+        `export destination ${resolved} is not a real directory (${component} is not a directory).`,
+        'MEMORY_EXPORT_DEST',
+      )
+    }
+  }
+}
+
 /** Check that a target directory is a real (possibly not-yet-created) path inside root with no symlink components. */
 export function assertExportTarget(dir: string, root: string, requireEmpty: boolean): void {
   const resolvedRoot = resolve(root)
@@ -433,10 +463,8 @@ export function writeBundle(
 ): { dir: string; zipPath?: string } {
   if (options.root !== undefined) assertExportTarget(dir, options.root, true)
   else {
+    assertNoSymlinkAncestors(dir)
     const stat = lstatSync(dir, { throwIfNoEntry: false })
-    if (stat !== undefined && (stat.isSymbolicLink() || !stat.isDirectory())) {
-      throw new MemoryError(`export dest ${dir} must be a real directory, not a symlink or file.`, 'MEMORY_EXPORT_DEST')
-    }
     if (stat !== undefined && readdirSync(dir).length > 0) {
       throw new MemoryError(`export dest ${dir} is not empty; exports never overwrite existing files.`, 'MEMORY_EXPORT_DEST')
     }
@@ -498,30 +526,53 @@ export function writeBundle(
  * present, every SHA-256 matching. Returns located problems, not a boolean,
  * because "a card is missing" only helps if you know which one.
  */
-export function verifyExport(dir: string, root?: string): { ok: boolean; missing: string[]; mismatched: string[] } {
+export function verifyExport(dir: string, root?: string): { ok: boolean; missing: string[]; mismatched: string[]; truncated: boolean } {
   if (root !== undefined) assertExportTarget(dir, root, false)
+  else {
+    const dirStat = lstatSync(dir, { throwIfNoEntry: false })
+    if (dirStat !== undefined && (dirStat.isSymbolicLink() || !dirStat.isDirectory())) {
+      return { ok: false, missing: ['destination is not a real directory'], mismatched: [], truncated: false }
+    }
+  }
   const manifestPath = join(dir, 'MANIFEST.json')
   const manifestStat = lstatSync(manifestPath, { throwIfNoEntry: false })
   if (manifestStat === undefined) {
-    return { ok: false, missing: ['MANIFEST.json'], mismatched: [] }
+    return { ok: false, missing: ['MANIFEST.json'], mismatched: [], truncated: false }
   }
   if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
-    return { ok: false, missing: ['MANIFEST.json (unsafe)'], mismatched: [] }
+    return { ok: false, missing: ['MANIFEST.json (unsafe)'], mismatched: [], truncated: false }
   }
-  let manifest: ExportManifest
+  let manifest: ExportManifest | null
   try {
-    manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as ExportManifest
+    manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as ExportManifest | null
   } catch {
-    return { ok: false, missing: ['MANIFEST.json (not valid JSON)'], mismatched: [] }
+    return { ok: false, missing: ['MANIFEST.json (not valid JSON)'], mismatched: [], truncated: false }
   }
-  // Entries the manifest does not describe as {path, sha256} strings are
-  // unusable; skip them rather than let one corrupt row crash the walk.
-  const listed = (Array.isArray(manifest.files) ? manifest.files : []).filter(
-    (entry): entry is ManifestEntry => entry !== null && typeof entry === 'object'
-      && typeof (entry as ManifestEntry).path === 'string' && typeof (entry as ManifestEntry).sha256 === 'string',
-  )
+  if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return { ok: false, missing: ['MANIFEST.json (not an object)'], mismatched: [], truncated: false }
+  }
   const missing: string[] = []
   const mismatched: string[] = []
+  if (!Array.isArray(manifest.files)) {
+    return { ok: false, missing: ['MANIFEST.json (files is not an array)'], mismatched: [], truncated: false }
+  }
+  // Corrupt rows are reported, never silently dropped: a manifest that can hide
+  // an unsigned or malformed entry would make verification meaningless.
+  const listed: ManifestEntry[] = []
+  for (let index = 0; index < manifest.files.length; index += 1) {
+    const raw = manifest.files[index] as unknown
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      missing.push(`manifest:invalid-row:${index}`)
+      continue
+    }
+    const entry = raw as Partial<ManifestEntry>
+    if (typeof entry.path !== 'string' || typeof entry.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(entry.sha256)
+      || typeof entry.bytes !== 'number' || !Number.isSafeInteger(entry.bytes) || entry.bytes < 0) {
+      missing.push(`manifest:invalid-row:${index}`)
+      continue
+    }
+    listed.push(entry as ManifestEntry)
+  }
   const resolvedDir = realpathSync(dir)
   for (const entry of listed) {
     if (!isSafeBundlePath(entry.path)) {
@@ -544,28 +595,50 @@ export function verifyExport(dir: string, root?: string): { ok: boolean; missing
       missing.push(`unsafe:${entry.path}`)
       continue
     }
-    if (sha256Hex(readFileSync(resolvedFile)) !== entry.sha256) mismatched.push(entry.path)
+    const data = readFileSync(resolvedFile)
+    if (data.length !== entry.bytes) mismatched.push(entry.path)
+    if (sha256Hex(data) !== entry.sha256 && !mismatched.includes(entry.path)) mismatched.push(entry.path)
   }
   // A bundle that gained files the manifest never signed is also dishonest.
   // The walk is bounded: verify is a model-reachable path, so a huge or deep
-  // directory must not turn it into an unbounded read.
+  // directory must not turn it into an unbounded read. Exceeding a bound marks
+  // the scan incomplete instead of silently returning a partial pass.
   const onDisk = new Set<string>()
+  let truncated = false
   const walk = (relativePath: string, depth: number): void => {
-    if (depth > 16 || onDisk.size > 4096) return
+    if (depth > 16) {
+      truncated = true
+      return
+    }
     for (const item of readdirSync(join(dir, relativePath), { withFileTypes: true })) {
       const child = relativePath === '' ? item.name : `${relativePath}/${item.name}`
       if (item.isSymbolicLink()) {
         missing.push(`unsafe:${child}`)
         continue
       }
-      if (item.isDirectory()) walk(child, depth + 1)
-      else onDisk.add(child)
+      if (item.isDirectory()) {
+        if (depth + 1 > 16) {
+          truncated = true
+          continue
+        }
+        walk(child, depth + 1)
+        continue
+      }
+      if (onDisk.size >= 4096) {
+        truncated = true
+        return
+      }
+      onDisk.add(child)
     }
   }
   walk('', 0)
   for (const path of onDisk) {
+    // memory-export.zip is a generated container, not a manifest member (signing
+    // it inside itself would be circular); it is still checked as a regular file
+    // above, and a symlink there is rejected by the walk.
     if (path === 'MANIFEST.json' || path === 'memory-export.zip') continue
     if (!listed.some(entry => entry.path === path)) missing.push(`unsigned:${path}`)
   }
-  return { ok: missing.length === 0 && mismatched.length === 0, missing, mismatched }
+  if (truncated) missing.push('scan:truncated')
+  return { ok: missing.length === 0 && mismatched.length === 0, missing, mismatched, truncated }
 }

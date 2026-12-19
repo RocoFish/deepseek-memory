@@ -49,11 +49,12 @@ export function textBlock(text: string): ContentBlock {
  * @returns a complete `UserMessage`, ready for `Agent.inject` or a request's messages.
  */
 export function createMemoryUserMessage(text: string): UserMessage {
-  const content: ContentBlock[] = [textBlock(text)]
+  const block = Object.freeze(textBlock(text))
+  const content = Object.freeze([block]) as unknown as ContentBlock[]
   return Object.freeze({
     id: nextMessageId(),
     role: 'user',
-    content: Object.freeze(content),
+    content,
     source: memorySource(),
-  }) as UserMessage
+  }) as unknown as UserMessage
 }

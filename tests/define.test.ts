@@ -279,3 +279,14 @@ test('a schema outside the supported subset is rejected instead of compiled loos
     /type must be string\/number\/integer\/boolean\/null\/array\/object/,
   )
 })
+
+test('validateArgs does not resolve prototype-chain keys as declared properties', () => {
+  const schema = {
+    type: 'object' as const,
+    properties: { text: { type: 'string' as const } },
+    additionalProperties: false,
+  }
+  const violations = localValidateArgs(schema, { text: 'ok', toString: 'x', constructor: 'y' })
+  assert.ok(violations.some(item => item.includes('toString') && item.includes('not a declared property')))
+  assert.ok(violations.some(item => item.includes('constructor') && item.includes('not a declared property')))
+})

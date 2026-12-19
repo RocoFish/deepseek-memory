@@ -809,8 +809,9 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         if (args.format === 'verify') {
           const { root, target } = resolveExportDest(args.dest, runtime, projectDir, Date.now(), false)
           const result = verifyExport(target, root)
-          if (result.ok) return `Export at ${target} verifies: every MANIFEST entry present, every SHA-256 matches.`
+          if (result.ok) return `Export at ${target} verifies: every MANIFEST entry present, every SHA-256 and byte count matches.`
           return `Export at ${target} FAILED verification.\nmissing: ${result.missing.join(', ') || 'none'}\nmismatched: ${result.mismatched.join(', ') || 'none'}`
+            + (result.truncated ? '\nnote: directory scan hit the depth/file limit, so verification is incomplete.' : '')
         }
 
         runtime.refresh(projectDir)

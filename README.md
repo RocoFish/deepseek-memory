@@ -399,11 +399,11 @@ suggests — it never silently rewrites a card, and no ruling deletes one.
   the full bundle zipped (`zip`). It writes only a fresh or empty directory
   inside `<snapshots>/exports`, with no symlink following and no overwrites.
   `include_user` defaults to `false`, so personal memory leaves the machine only
-  when requested explicitly. `MANIFEST.json` signs every file with SHA-256;
-  credential-shaped strings — tokens, PATs, private keys — are masked and
-  counted by kind rather than exported raw; and `format: "verify"` re-checks an
-  export later inside the same root, naming any missing, tampered, or unsafe
-  file.
+  when requested explicitly. `MANIFEST.json` signs every file with SHA-256 and
+  byte count; credential-shaped strings — tokens, PATs, private keys — are
+  masked and counted by kind rather than exported raw; and `format: "verify"`
+  re-checks an export later inside the same root, naming any missing, tampered,
+  unsafe, or size-mismatched file and flagging an incomplete directory scan.
 
 ## Design notes
 

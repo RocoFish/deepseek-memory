@@ -565,7 +565,7 @@ function checkValue(schema: JsonSchemaNode, value: unknown, path: string, violat
     const required = Array.isArray(node['required']) ? (node['required'] as string[]) : []
 
     for (const key of Object.keys(record)) {
-      const child = properties[key]
+      const child = Object.hasOwn(properties, key) ? properties[key] : undefined
       if (child === undefined) {
         if (node['additionalProperties'] === false) {
           violations.push(`"${propertyPath(path, key)}" is not a declared property`)

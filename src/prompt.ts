@@ -15,6 +15,7 @@
  */
 import type { MemoryEntry, MemoryTier } from './store.ts'
 import { codePointLength } from './store.ts'
+import { sanitizeUntrusted } from './untrusted.ts'
 
 /** Section placement. Late enough to follow harness guidance, early enough to precede tool schemas. */
 export const MEMORY_SECTION_ORDER = 60
@@ -115,9 +116,16 @@ export function renderMemory(tiers: readonly TierView[], budgetChars: number): R
     }
   }
 
+  const textOf = new Map<MemoryEntry, string>()
   const costOf = new Map<string, number>()
   for (const item of candidates) {
-    for (const entry of item.entries) costOf.set(`${item.view.tier}\u0000${entry.id}`, codePointLength(`- ${entry.text}`) + 1)
+    for (const entry of item.entries) {
+      // Defense in depth at the render boundary: even an entry that reached the
+      // store without write/load normalization cannot forge the wrapper tags.
+      const text = sanitizeUntrusted(entry.text)
+      textOf.set(entry, text)
+      costOf.set(`${item.view.tier}\u0000${entry.id}`, codePointLength(`- ${text}`) + 1)
+    }
   }
   const used = new Map<MemoryTier, number>(candidates.map(item => [item.view.tier, 0]))
 
@@ -141,7 +149,13 @@ export function renderMemory(tiers: readonly TierView[], budgetChars: number): R
     for (const item of candidates) {
       const chosen = selected.get(item.view.tier)!
       if (chosen.length === 0) continue
-      lines.push('<untrusted-data>', `### ${item.view.label}`, ...chosen.map(entry => `- ${entry.text}`), '</untrusted-data>', '')
+      lines.push(
+        '<untrusted-data>',
+        `### ${item.view.label}`,
+        ...chosen.map(entry => `- ${textOf.get(entry) ?? sanitizeUntrusted(entry.text)}`),
+        '</untrusted-data>',
+        '',
+      )
       injected.push(...chosen)
     }
     if (injected.length === 0) return { text: '', injected, omitted: total, truncated: total > 0 }
