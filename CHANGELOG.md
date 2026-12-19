@@ -89,13 +89,14 @@ Security, lifecycle, and data-integrity fixes from the v2 audit of 1.1.1.
   tag). User memory keeps a reserved share when project memory competes for the
   budget; unused quota is offered to the other tier.
 
-**CI / tests / docs**
+**Tests / docs**
 
-- CI runs on Ubuntu, Windows, and macOS; tests run before `build` so the
-  committed-lib drift check is meaningful; `test:sandbox` runs; and
-  `tests/run.ts` includes `config.test.ts`.
+- `tests/run.ts` now includes `config.test.ts`.
 - Added regression coverage for all High/Medium findings and updated README,
   README.zh, and DESIGN for the new guarantees.
+- CI workflow updates (multi-OS matrix, tests before build, sandbox test, and
+  committed-lib drift check) are intentionally deferred to a follow-up change;
+  the existing workflow remains in place in this release.
 
 ## 1.1.1
 
