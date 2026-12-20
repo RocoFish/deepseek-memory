@@ -75,11 +75,11 @@ export declare function validateAction(raw: unknown): {
  *
  * Actions are grouped by tier and each tier is applied as one unit:
  *
- * - Every action for a tier mutates the tier's in-memory store first. If any
- *   action is refused — a bad id, a full store, a scope violation — the tier's
- *   cached store is discarded without committing, which rolls its in-memory
- *   changes back to the on-disk state. A partially valid proposal therefore
- *   cannot leave a store in a state the model did not propose.
+ * - Every action for a tier mutates a fresh working store inside one atomic
+ *   mutation. If any action is refused — a bad id, a full store, a scope
+ *   violation — the working store is discarded without writing, so a
+ *   partially valid proposal cannot leave a store in a state the model did not
+ *   propose.
  * - If the tier's store cannot even be opened — an unreadable or malformed
  *   file — none of its actions are attempted; they all land in `rejected`
  *   with the reason, and the remaining tiers still run.

@@ -18,6 +18,8 @@ export declare const MAX_TAG_CHARS = 64;
 export declare const STORE_FORMAT = 2;
 /** The oldest format this build still reads. */
 export declare const MIN_READ_FORMAT = 1;
+/** Fingerprint marker for a store that had no file on disk when loaded. */
+export declare const MISSING_FILE_FINGERPRINT = "missing";
 /** Which tier a store belongs to. */
 export type MemoryTier = 'user' | 'project';
 /**
@@ -149,8 +151,16 @@ export declare class MemoryStore {
      * overwrite entries this process never saw.
      */
     get diskRevision(): number;
-    /** Record that the current state is now persisted at its {@link MemoryStore.revision}. */
-    markPersisted(): void;
+    /** SHA-256 of the file bytes this state was loaded from, or `missing`. */
+    get diskFingerprint(): string;
+    /**
+     * Highest live-entry count this state may commit. Normally the configured
+     * maximum; in recovery mode it is the count loaded from the over-limit file,
+     * so deletions remain possible without allowing the overflow to grow.
+     */
+    get liveCommitCeiling(): number;
+    /** Record the exact revision and file fingerprint that were just persisted. */
+    markPersisted(persistedRevision: number, fingerprint: string): void;
     /** When this store was last mutated, epoch milliseconds, or 0 for a fresh store. */
     get updatedAt(): number;
     /** Number of stored entries, including superseded and archived cards. */
@@ -176,6 +186,7 @@ export declare class MemoryStore {
      */
     load(raw: unknown, source: string, options?: {
         allowLiveOverflow?: boolean;
+        fingerprint?: string;
     }): void;
     /** The value to serialize. */
     toFile(now: number): StoreFile;

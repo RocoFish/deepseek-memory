@@ -48,6 +48,9 @@ export const STORE_FORMAT = 2
 /** The oldest format this build still reads. */
 export const MIN_READ_FORMAT = 1
 
+/** Fingerprint marker for a store that had no file on disk when loaded. */
+export const MISSING_FILE_FINGERPRINT = 'missing'
+
 /** Which tier a store belongs to. */
 export type MemoryTier = 'user' | 'project'
 
@@ -298,6 +301,13 @@ export class MemoryStore {
    * never this — the disk has not moved until a commit lands.
    */
   #diskRevision = 0
+  /** SHA-256 of the exact on-disk bytes this state was loaded from. */
+  #diskFingerprint: string = MISSING_FILE_FINGERPRINT
+  /**
+   * Live-entry count observed when the state was loaded. Used only to bound
+   * recovery writes: an already-over-capacity file may shrink, but may not grow.
+   */
+  #loadedLiveCount = 0
 
   /** Which tier this store represents. */
   readonly tier: MemoryTier
@@ -333,9 +343,24 @@ export class MemoryStore {
     return this.#diskRevision
   }
 
-  /** Record that the current state is now persisted at its {@link MemoryStore.revision}. */
-  markPersisted(): void {
-    this.#diskRevision = this.#revision
+  /** SHA-256 of the file bytes this state was loaded from, or `missing`. */
+  get diskFingerprint(): string {
+    return this.#diskFingerprint
+  }
+
+  /**
+   * Highest live-entry count this state may commit. Normally the configured
+   * maximum; in recovery mode it is the count loaded from the over-limit file,
+   * so deletions remain possible without allowing the overflow to grow.
+   */
+  get liveCommitCeiling(): number {
+    return Math.max(this.#limits.maxEntries, this.#loadedLiveCount)
+  }
+
+  /** Record the exact revision and file fingerprint that were just persisted. */
+  markPersisted(persistedRevision: number, fingerprint: string): void {
+    this.#diskRevision = persistedRevision
+    this.#diskFingerprint = fingerprint
   }
 
   /** When this store was last mutated, epoch milliseconds, or 0 for a fresh store. */
@@ -376,7 +401,7 @@ export class MemoryStore {
    * @param raw - parsed JSON, however malformed.
    * @param source - where it came from, for diagnostics.
    */
-  load(raw: unknown, source: string, options: { allowLiveOverflow?: boolean } = {}): void {
+  load(raw: unknown, source: string, options: { allowLiveOverflow?: boolean; fingerprint?: string } = {}): void {
     if (raw === null || typeof raw !== 'object') {
       throw new MemoryError(`memory store at ${source} is not an object`, 'MEMORY_STORE_MALFORMED')
     }
@@ -456,6 +481,8 @@ export class MemoryStore {
     this.#entries = loaded
     this.#revision = typeof file.revision === 'number' ? file.revision : 0
     this.#diskRevision = this.#revision
+    this.#diskFingerprint = options.fingerprint ?? MISSING_FILE_FINGERPRINT
+    this.#loadedLiveCount = liveCount
     this.#updatedAt = typeof file.updatedAt === 'number' ? file.updatedAt : 0
     this.#source = source
   }

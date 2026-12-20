@@ -84,8 +84,7 @@ test('applyActions applies a valid set and reports each change', async () => {
 test('applyActions rolls the whole tier back when one action in it is refused', async () => {
   const box = sandbox()
   try {
-    box.runtime.store('project').add({ text: 'a real entry worth keeping', origin: 'user', now: 1 })
-    await box.runtime.commit('project')
+    await box.runtime.commitMutation('project', undefined, store => store.add({ text: 'a real entry worth keeping', origin: 'user', now: 1 }))
     const { applied, rejected } = await applyActions(box.runtime, [
       { op: 'add', tier: 'project', text: 'a brand new convention here' },
       { op: 'update', tier: 'project', id: 'mdoesnotexist', text: 'ghost' },
@@ -171,16 +170,20 @@ test('applyActions rejects a disabled tier', async () => {
 test('a delete proposal removes exactly the named entry', async () => {
   const box = sandbox()
   try {
-    const store = box.runtime.store('project')
-    const keep = store.add({ text: 'a fact that stays in memory', origin: 'user', now: 1 })
-    const drop = store.add({ text: 'a fact that should be forgotten', origin: 'user', now: 1 })
+    const seeded = await box.runtime.commitMutation('project', undefined, (store) => {
+      const keep = store.add({ text: 'a fact that stays in memory', origin: 'user', now: 1 }).entry
+      const drop = store.add({ text: 'a fact that should be forgotten', origin: 'user', now: 1 }).entry
+      return { keep, drop }
+    })
+    const { keep, drop } = seeded.result
     const { applied, rejected } = await applyActions(box.runtime, [
-      { op: 'delete', tier: 'project', id: drop.entry.id },
+      { op: 'delete', tier: 'project', id: drop.id },
     ], 1000)
     assert.equal(rejected.length, 0)
     assert.equal(applied.length, 1)
-    assert.equal(store.size, 1)
-    assert.equal(store.entries()[0]?.id, keep.entry.id)
+    const after = box.runtime.store('project')
+    assert.equal(after.size, 1)
+    assert.equal(after.entries()[0]?.id, keep.id)
   } finally { box.cleanup() }
 })
 

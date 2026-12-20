@@ -259,11 +259,11 @@ export function validateAction(raw: unknown): { action: ProposedAction } | { ref
  *
  * Actions are grouped by tier and each tier is applied as one unit:
  *
- * - Every action for a tier mutates the tier's in-memory store first. If any
- *   action is refused — a bad id, a full store, a scope violation — the tier's
- *   cached store is discarded without committing, which rolls its in-memory
- *   changes back to the on-disk state. A partially valid proposal therefore
- *   cannot leave a store in a state the model did not propose.
+ * - Every action for a tier mutates a fresh working store inside one atomic
+ *   mutation. If any action is refused — a bad id, a full store, a scope
+ *   violation — the working store is discarded without writing, so a
+ *   partially valid proposal cannot leave a store in a state the model did not
+ *   propose.
  * - If the tier's store cannot even be opened — an unreadable or malformed
  *   file — none of its actions are attempted; they all land in `rejected`
  *   with the reason, and the remaining tiers still run.
@@ -300,79 +300,57 @@ export async function applyActions(
 
   for (const [tier, tierActions] of byTier) {
     const tierApplied: string[] = []
-    let failure: string | undefined
-    // The store is opened lazily, inside the try: a store that cannot be read
-    // (malformed file, over budget) throws from `runtime.store(tier)`, and
-    // that failure must reject the tier's actions like any other refusal —
-    // not escape and abort every remaining tier silently.
-    let store: ReturnType<MemoryRuntime['store']> | undefined
-
-    for (const action of tierActions) {
-      try {
-        store ??= runtime.store(tier, projectDir)
-        if (action.op === 'add') {
-          const result = store.add({
-            text: action.text,
-            tags: action.tags,
-            subject: action.subject,
-            key: action.key,
-            origin: 'consolidator',
-            now,
-          })
-          tierApplied.push(result.created ? `add ${tier} ${result.entry.id}` : `add ${tier} ${result.entry.id} (already present)`)
-        } else if (action.op === 'update') {
-          const entry = store.update({
-            id: action.id,
-            text: action.text,
-            tags: action.tags,
-            subject: action.subject,
-            key: action.key,
-            origin: 'consolidator',
-            now,
-          })
-          tierApplied.push(`update ${tier} ${entry.id}`)
-        } else if (action.op === 'delete') {
-          const entry = store.remove(action.id, now)
-          tierApplied.push(`delete ${tier} ${entry.id}`)
-        }
-      } catch (error) {
-        const detail = error instanceof MemoryError ? error.message : String(error)
-        if (store === undefined) {
-          // The tier's store could not even be opened (an unreadable or
-          // malformed file): every action in the tier fails the same way, so
-          // report each one instead of a single line that hides the rest of
-          // the proposal.
-          rejected.push(...tierActions.map(({ op }) => `${op} ${tier}: ${detail}`))
-        } else {
-          failure = `${action.op} ${tier}: ${detail}`
-        }
-        break
-      }
-    }
-
-    if (failure !== undefined) {
-      // Roll the tier back: nothing was committed, so dropping the mutated
-      // cache makes the next read observe the on-disk state. The tier's other
-      // actions are reported as rolled back, not as applied.
-      runtime.discard(tier, projectDir)
-      rejected.push(failure)
-      rejected.push(...tierApplied.map(description => `${description}: rolled back with the tier`))
-      continue
-    }
+    let activeAction: ProposedAction | undefined
 
     try {
-      // `failure === undefined` implies at least one action ran, which implies
-      // the store was opened.
-      await runtime.commit(tier, store!, projectDir)
+      await runtime.commitMutation(tier, projectDir, (store) => {
+        for (const action of tierActions) {
+          activeAction = action
+          if (action.op === 'add') {
+            const result = store.add({
+              text: action.text,
+              tags: action.tags,
+              subject: action.subject,
+              key: action.key,
+              origin: 'consolidator',
+              now,
+            })
+            tierApplied.push(result.created ? `add ${tier} ${result.entry.id}` : `add ${tier} ${result.entry.id} (already present)`)
+          } else if (action.op === 'update') {
+            const entry = store.update({
+              id: action.id,
+              text: action.text,
+              tags: action.tags,
+              subject: action.subject,
+              key: action.key,
+              origin: 'consolidator',
+              now,
+            })
+            tierApplied.push(`update ${tier} ${entry.id}`)
+          } else if (action.op === 'delete') {
+            const entry = store.remove(action.id, now)
+            tierApplied.push(`delete ${tier} ${entry.id}`)
+          }
+          activeAction = undefined
+        }
+      })
       applied.push(...tierApplied)
     } catch (error) {
-      // The commit is atomic per tier, so a failure here persisted nothing for
-      // this tier; the actions move to rejected with the reason. Commit
-      // failures already drop a stale cache; discard again so a failure that
-      // did not (e.g. a lock timeout) cannot leave uncommitted mutations live.
-      runtime.discard(tier, projectDir)
       const detail = error instanceof MemoryError ? error.message : String(error)
-      rejected.push(...tierApplied.map(description => `${description}: not committed (${detail})`))
+      if (activeAction !== undefined) {
+        // One action failed after earlier actions mutated the temporary store.
+        // Nothing for this tier was written, so report the failed action and the
+        // actions that rolled back with it.
+        rejected.push(`${activeAction.op} ${tier}: ${detail}`)
+        rejected.push(...tierApplied.map(description => `${description}: rolled back with the tier`))
+      } else if (tierApplied.length === 0) {
+        // The tier's store could not even be opened (an unreadable or malformed
+        // file): every action in the tier fails the same way.
+        rejected.push(...tierActions.map(({ op }) => `${op} ${tier}: ${detail}`))
+      } else {
+        // All mutations ran, but the atomic write itself failed.
+        rejected.push(...tierApplied.map(description => `${description}: not committed (${detail})`))
+      }
     }
   }
 

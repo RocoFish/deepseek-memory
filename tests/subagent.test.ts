@@ -317,8 +317,7 @@ test('a change the child really made through the store is observed', async () =>
     const { registry, reservations } = testRegistry()
     const fake = fakeActivationSubagents(
       async () => {
-        box.runtime.store('project').add({ text: 'the user prefers concise answers', origin: 'consolidator', now: 5 })
-        await box.runtime.commit('project')
+        await box.runtime.commitMutation('project', undefined, store => store.add({ text: 'the user prefers concise answers', origin: 'consolidator', now: 5 }))
         return runReturning({ stopReason: 'completed', structured: { summary: 'added a preference', changed: true } }).handle
       },
       () => { reservations.at(-1)!.markNarrowed() },

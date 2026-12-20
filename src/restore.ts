@@ -149,8 +149,8 @@ export async function applyRestore(
     if (bucket === undefined) byTier.set(selection.tier, [selection])
     else bucket.push(selection)
   }
-  // Backup first. This refreshes the runtime, so the stores loaded below are
-  // the on-disk truth the diff was computed against.
+  // Backup first, then reload the runtime so the validation below works from
+  // the on-disk truth the pre-restore snapshot captured.
   const backup = createSnapshot(runtime, 'pre-restore', `restore:${snapshot.id}`, now, projectDir)
   runtime.refresh(projectDir)
 
@@ -196,12 +196,11 @@ export async function applyRestore(
 
   const touched: { tier: MemoryTier; added: number; removed: number; modified: number }[] = []
   for (const [tier, tierSelections] of byTier) {
-    const store = runtime.store(tier, projectDir)
     const snapshotEntries = snapshotEntriesByTier.get(tier)!
-    let added = 0
-    let removed = 0
-    let modified = 0
-    try {
+    const counts = await runtime.commitMutation(tier, projectDir, (store) => {
+      let added = 0
+      let removed = 0
+      let modified = 0
       for (const selection of tierSelections) {
         if (selection.direction === 'remove') {
           store.remove(selection.id, now)
@@ -213,14 +212,9 @@ export async function applyRestore(
         if (selection.direction === 'add') added += 1
         else modified += 1
       }
-      await runtime.commit(tier, store, projectDir)
-    } catch (error) {
-      // Roll the tier's cache back to disk: an aborted restore must not leave
-      // uncommitted mutations visible to injection or the next write.
-      runtime.discard(tier, projectDir)
-      throw error
-    }
-    touched.push({ tier, added, removed, modified })
+      return { added, removed, modified }
+    })
+    touched.push({ tier, ...counts.result })
   }
   return { preRestoreId: backup.id, touched }
 }

@@ -27,9 +27,15 @@ export interface TierLocation {
     readonly file: string;
     /** Whether the tier directory already exists; creation is not implied by reading. */
     readonly existed: boolean;
+    /** The only path this tier's real directory may resolve to. */
+    readonly expectedDir: string;
+    /** Real path of the validated tier directory, or its expected path when absent. */
+    readonly resolvedDir: string;
 }
 /** Outcome of one committed mutation, for logs and for the tool result. */
-export interface CommitResult {
+export interface CommitResult<T = undefined> {
+    /** Whatever the mutation callback returned. */
+    readonly result: T;
     /** Revision number after the commit. */
     readonly revision: number;
     /** Previous-revision backup path, when one was written. */
@@ -40,8 +46,10 @@ export interface CommitResult {
  *
  * Reads are cached per tier for the life of the plugin: the files are small, and
  * re-reading them on every prompt assembly would put filesystem work on the
- * request path. The cache is refreshed at the start of each consolidation and
- * whenever a tool mutates, so external edits become visible at those points.
+ * request path. Paths are never trusted from the cache: every read and write
+ * resolves and validates the directory and file again. The cache is refreshed
+ * at the start of each consolidation and whenever a tool mutates, so external
+ * edits become visible at those points.
  */
 export declare class MemoryRuntime {
     #private;
@@ -108,25 +116,17 @@ export declare class MemoryRuntime {
      */
     gateMutation(agentId?: string): void;
     /**
-     * Atomically commit one tier's current state, keeping the previous revision.
+     * Atomically apply and persist one tier's mutation.
      *
-     * Two refusal guards, both cheaper than the failures they prevent:
-     *
-     * - `expected` — the exact store object the caller mutated. If the runtime's
-     *   cache was dropped (a `refresh()`) between the caller's mutation and this
-     *   commit, the mutations were made to a store the runtime no longer owns, and
-     *   persisting here would silently resurrect stale state. Refuse instead.
-     * - disk revision — if the file on disk was committed by another process since
-     *   this store was loaded, persisting would overwrite entries this process
-     *   never saw (a lost update). Refuse instead.
-     *
-     * Both refusals drop the tier's cached copy so the next read sees the
-     * on-disk truth, and throw a {@link MemoryError} whose message the model (or a
-     * retry loop) can act on.
-     * @param tier - which store to persist.
-     * @param expected - the store object the caller mutated, when the caller holds one.
+     * The entire check-mutate-validate-write sequence runs inside the in-process
+     * queue and the cross-process tier lock. The mutation receives a fresh store
+     * loaded from validated on-disk bytes; it is installed in the cache only
+     * after the new file has been written. If the on-disk file changed since the
+     * cached state was loaded — including a manual edit that left `revision`
+     * untouched — the write is refused with `MEMORY_STORE_CONFLICT` and the file
+     * on disk is preserved byte-for-byte.
      */
-    commit(tier: MemoryTier, expected?: MemoryStore, projectDir?: string | null): Promise<CommitResult | undefined>;
+    commitMutation<T>(tier: MemoryTier, projectDir: string | null | undefined, mutate: (store: MemoryStore) => T): Promise<CommitResult<T>>;
     /** Disarm every mutation budget, for plugin shutdown. */
     disarmAllMutationBudgets(): void;
     /** Convenience: the entry list a tool should show for one tier. */
