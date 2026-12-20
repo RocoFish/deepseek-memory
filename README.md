@@ -42,7 +42,7 @@ instructions, no "as I said before".
 | Piece | Behaviour |
 | --- | --- |
 | **Two tiers** | `user` (`$DSH_HOME/memory/`) for who the person is; `project` (`<cwd>/.dsh-memory/`) for this repository's conventions and decisions. |
-| **Tools** | `memory_add`, `memory_update`, `memory_delete`, `memory_list`, `memory_search`, `memory_status`, plus `memory_conflicts`, `memory_arbitrate`, `memory_snapshot`, `memory_restore`, `memory_export` for ruling on conflicts, rolling back, and taking the library with you. `memory_add` takes optional `subject` and `key` (and `memory_update` can change both); cards sharing `(subject, key)` compete in conflict resolution. `memory_list` shows each card's registration and status; `memory_status` reports scope violations and over-limit recovery state without acting on them. |
+| **Tools** | `memory_add`, `memory_update`, `memory_delete`, `memory_list`, `memory_search`, `memory_status`, plus `memory_conflicts`, `memory_arbitrate`, `memory_snapshot`, `memory_restore`, `memory_export` for ruling on conflicts, rolling back, and taking the library with you. `memory_add` takes optional `subject` and `key` (and `memory_update` can change both); cards sharing `(subject, key)` compete in conflict resolution. `tier: "auto"` prefers the user tier when available. `memory_list` shows each card's registration, status, and `confidence/origin/source`; `memory_status` reports scope violations and over-limit recovery state without acting on them. |
 | **Injection** | A `systemPrompt` section whose text is a *provider*, so it is recomputed at every assembly. Nothing is written into session history. |
 | **After-turn consolidation** | A restricted child agent reviews the closed turn through the memory tools alone. |
 | **Plain files** | The store is readable JSON, hand-editable, diffable in git, and every mutation keeps the previous revision. |
@@ -69,8 +69,9 @@ demands the allowlist, which was measured rather than assumed. Committing `lib/`
 and dropping the entry is what actually removes the step; `prepublishOnly` still builds
 for npm, where no consumer is affected.
 
-Contributors cloning the repository get no `lib/` (or can delete it) and build with
-`pnpm install && pnpm run build`.
+Contributors changing `src/` should rebuild with `pnpm install && pnpm run build`
+and commit the updated `lib/`; CI verifies that the committed build matches a
+fresh build of `src/`.
 
 **This repository is developed and audited with pnpm; `pnpm-lock.yaml` is the one
 lockfile.** `pnpm-workspace.yaml` carries `overrides` (zod is pinned to 4.6.6) that
@@ -153,7 +154,8 @@ coerced, so a quoted value cannot accidentally enable a tier.
 Paying a model call after every turn is wasteful, because most turns contain
 nothing durable. The gate is a local, deterministic scan for the situations that
 actually change long-term memory: an explicit request to remember, a correction, a
-standing preference, a decision, or a constraint. It is biased toward
+standing preference, an identity or tool-use fact, a decision, or a durable
+constraint. It is biased toward
 **under**-triggering on purpose — a missed consolidation is repaired by the next
 related turn, whereas an eager consolidator eventually starts inventing memories.
 Set `consolidation: always` if you want the faithful behaviour instead.
@@ -219,35 +221,45 @@ The guarantees that hold on `main`:
   Nothing remembered is ever executed as a command, and no tool result from a
   memory read is shaped like one.
 - **Secrets are refused at write time.** Credential-shaped text (GitHub/OpenAI/
-  AWS/Slack tokens, private-key blocks) is rejected by `memory_add` and
-  `memory_update` with `MEMORY_SECRET_DETECTED`; export keeps its independent
-  redaction as a second line of defence.
-- **Refuse, don't truncate.** Load-time validation rejects out-of-bounds stores
-  (entry count/size, tag count/length) instead of silently keeping a broken prefix.
-  The failure mode is fail-closed: an invalid store disables that tier for the
-  session and `memory_status` says so, rather than serving the model a partial,
-  arbitrarily-cut view of what is "known" about the user.
-- **History stays inside the store.** The per-tier `history/` directory used for
-  backups is validated before any write or prune: a symlink, a non-directory, or
-  any path escaping the tier is refused with `MEMORY_STORE_ESCAPE`, and backup
-  files are created with exclusive-create flags, so a planted symlink cannot
-  redirect history writes (or deletions) outside the store. The `snapshots/` and
-  default `exports/` directories get the same symlink/redirect check before
-  snapshot reads, writes, pruning, or export writes.
-- **Atomic, serialized writes without blocking the host.** Commits run under a
-  per-tier lock file that records the owning PID and a random token. Waiting is
-  asynchronous (`setTimeout`), so a contended lock never blocks the host event
-  loop; a dead owner's lock is reclaimed by PID liveness, a live owner's lock is
-  respected, and release only unlinks a lock still bearing this commit's token.
-  A disk-revision re-check runs inside the lock, and every write is
-  self-validated against the strict loader and the file-size ceiling before a
-  unique temp file is renamed into place — no write path can produce a store the
-  loader refuses, and an interrupted write never leaves a half-written file.
-- **Lost updates refused.** If another process committed the tier after this
-  session loaded it, the write is refused with `MEMORY_STORE_CONFLICT` rather
-  than silently dropping the other writer's entries. Concurrent-write handling
-  is **refuse, then re-read** — never merge, because a merge of two model-written
-  stores is itself an injection surface.
+  AWS/Slack tokens, private-key blocks) is rejected on add, update, and restore
+  with `MEMORY_SECRET_DETECTED`; export keeps its independent redaction as a
+  second line of defence.
+- **Refuse, don't truncate.** Load-time validation rejects malformed entries and
+  out-of-bounds stores (entry count/size, tag count/length, id length,
+  `supersedes` count/entry length, `sourceSession` length) instead of silently
+  dropping or truncating them. The failure mode is fail-closed: an invalid store
+  disables that tier for the session and `memory_status` says so, rather than
+  serving the model a partial view of what is "known" about the user. A store
+  that is valid but over `maxEntries` loads in **recovery mode**: updates and
+  deletions can be committed, while additions and reactivations are refused
+  until the live count is back within the ceiling.
+- **Paths stay inside their tier.** Tier directories, `memory.json`, lock files,
+  `history/`, `snapshots/`, and default `exports/` are re-validated with
+  `lstat`/`realpath` on every operation instead of trusting a cached path. A
+  symlink, dangling link, non-directory, or non-regular file is refused with
+  `MEMORY_STORE_ESCAPE`; backup files use exclusive-create flags, and snapshot
+  cleanup deletes only re-validated regular files inside the snapshots directory.
+- **Atomic, serialized writes without blocking the host.** All production writes
+  go through `MemoryRuntime.commitMutation()`: an in-process per-tier queue and
+  a cross-process lock file (owning PID plus random token) serialize the whole
+  check-mutate-validate-write sequence. Waiting uses `setTimeout`, so a
+  contended lock never blocks the host event loop; a dead owner's lock is
+  reclaimed by PID liveness, and release only unlinks a lock still bearing this
+  commit's token. Inside the lock the runtime validates paths, compares the
+  on-disk file with the loaded state, mutates a fresh working store, validates
+  the serialized result against the strict loader and file-size ceiling, writes
+  history, and atomically renames a unique temp file. The cache is updated only
+  after the rename succeeds, and an interrupted write never leaves a half-written
+  file.
+- **Lost updates and manual edits refused.** If another process committed the
+  tier after this session loaded it, or the file's exact bytes changed outside
+  the plugin (including a hand edit that left `revision` untouched, a deletion,
+  or an externally created file), the write is refused with
+  `MEMORY_STORE_CONFLICT` and the file on disk is preserved byte-for-byte. The
+  runtime compares both the disk revision and a SHA-256 fingerprint of the exact
+  loaded bytes. Concurrent-write handling is **refuse, then re-read** — never
+  merge, because a merge of two model-written stores is itself an injection
+  surface.
 - **The consolidator cannot act on what it reads.** The child agent's only tools
   are `memory_*`; everything else is removed from its prompt and refused at
   execution. On DSH 0.3 that narrowing is applied with a child-scoped
@@ -264,7 +276,7 @@ The guarantees that hold on `main`:
 - **Tier location is never guessed, and project tiers are per session.**
   Neither tier falls back to the working directory: the user tier resolves
   `DSH_HOME` and a fixed chain of well-known homes (the profile directory must
-  be absolute), the project tier uses each session's own validated
+  be absolute), the project tier uses each session's own recorded
   `header.cwd`, and a tier whose location cannot be established stays **off and
   says so**. Store caches are keyed by `(tier, project directory)`, so two
   open projects never overwrite each other or invalidate each other mid-write.
@@ -278,9 +290,10 @@ The guarantees that hold on `main`:
   (`wx`), never follow a symlink inside the destination, and manifest paths are
   validated against traversal during `verify`. Personal memory is excluded by
   default (`include_user: false`).
-- **Bounded everything.** Entry count, entry size, tag count, tag length, injected
-  characters per request, changes per consolidation run, history backups (20 files /
-  5 MiB per tier), and consolidation wall-clock are all hard-ceilinged, and resource-shaped
+- **Bounded everything.** Entry count, entry size, tag count/length, id length,
+  `supersedes` count/entry length, `sourceSession` length, injected characters per
+  request, changes per consolidation run, history backups (20 files / 5 MiB per
+  tier), and consolidation wall-clock are all hard-ceilinged, and resource-shaped
   config options clamp to those ceilings rather than trusting operator input.
   A store cannot be grown into a context-stuffing attack on the injection side,
   and history cannot fill the disk.
@@ -296,9 +309,10 @@ The guarantees that hold on `main`:
   text are bypassable by anyone who can read the source — which, this being public,
   is everyone — and they sell a false sense of safety while occasionally censoring
   legitimate memories. The wrapping-and-authority model above is the actual defense.
-- **No user-confirmation step.** The consolidator is designed to run headless;
-  interrupting the user after every turn to approve a fact about themselves is the
-  failure mode this plugin exists to remove.
+- **No per-turn user-confirmation step.** The consolidator is designed to run
+  headless; interrupting the user after every turn to approve a fact about
+  themselves is the failure mode this plugin exists to remove. Explicit
+  `memory_arbitrate` rulings remain the path that grants `user-confirmed` trust.
 - **No fact-verification.** The store records what the conversation said, with
   `origin` attribution, not what is true. A confident falsehood consolidated into
   memory is bounded in blast radius (small, curated, visible in `memory_list`,
@@ -328,7 +342,7 @@ The guarantees that hold on `main`:
       "tags": ["build"],
       "createdAt": 1789990000000,
       "updatedAt": 1790000000000,
-      "origin": "consolidator"
+      "origin": "assistant"
     }
   ]
 }
@@ -359,17 +373,19 @@ When two cards answer the same `(subject, key)`, the injected view shows only th
 winner — decided by scope rank, then confidence, then recency — and the losers stay
 in the store **shadowed**, never deleted. Each tier also has a scope remit it
 enforces on write: the project tier holds only `project` cards, the user tier only
-`personal-*` cards. A card found outside its remit is reported by `memory_status`
-as a scope violation and flagged for you to arbitrate — the system suggests, it
-does not silently rewrite. Only `active` and `disputed` cards count toward
-`maxEntries`; superseded and archived cards are kept for replay without consuming
-the budget.
+`personal-*` cards. A card found outside its remit is reported by `memory_status`,
+excluded from prompt injection, and refused by snapshot restore — the system
+suggests and flags it for arbitration, it does not silently rewrite. Only
+`active` and `disputed` cards count toward `maxEntries`; superseded and archived
+cards are kept for replay without consuming the budget.
 
-The id is derived from the entry text, so adding the same fact twice is a no-op and
-a rewritten entry keeps its identity. A file whose `format` is newer than the
-running build is refused rather than guessed at. Format 1 files are migrated on
-load (each entry gains its registration from the tier's defaults) and are
-persisted as format 2 on the next commit.
+The id is derived from the entry text, so adding an active fact twice is a no-op
+and a rewritten entry keeps its identity. Re-adding a fact whose card is archived
+or superseded reactivates that card and reports `Restored` instead of claiming
+nothing changed. A file whose `format` is newer than the running build is refused
+rather than guessed at. Format 1 files are migrated on load (each entry gains its
+registration from the tier's defaults) and are persisted as format 2 on the next
+commit.
 
 The project tier is meant to be committed by the *user* in *their* repository, so
 `.dsh-memory/` is a sensible addition to a project's `.gitignore` if they would
@@ -393,13 +409,15 @@ suggests — it never silently rewrites a card, and no ruling deletes one.
   decision replays later. `merge` folds several cards into one new card.
   `mark-wrong` archives a card, keeping it for replay. `confirm-import` moves
   an imported card into a real scope — `project` or `personal-global` only.
-  `personal-topic` is deliberately not offered: prompt injection resolves with
-  no subjects, so a topic-scoped card would consume an injection slot yet
-  never render in the prompt; confirmed cards always go to an always-visible
-  scope. Every action snapshots the whole library first.
+  `personal-topic` is deliberately not offered: prompt injection only derives
+  the project directory basename as its subject, so an arbitrary topic-scoped
+  card would usually consume an injection slot without ever rendering; confirmed
+  cards always go to an always-visible scope. Every action snapshots the whole
+  library first.
 - `memory_snapshot` / `memory_restore` — named, restorable points-in-time of
   the whole library. Snapshots capture on-disk truth and live in the user tier
-  (`$DSH_HOME/memory/snapshots/`), never inside the project repository.
+  (`$DSH_HOME/memory/snapshots/`) when it is enabled, with the project tier as a
+  fallback, never inside the project repository itself.
   Retention keeps the newest pre-op x20, daily x7, weekly x4, and pre-restore
   x10; the first session of a day or week writes its snapshot automatically.
   Restore is preview-first: the diff sorts every change into `added`, `removed`,
@@ -421,7 +439,7 @@ suggests — it never silently rewrites a card, and no ruling deletes one.
 
 ## Design notes
 
-Four constraints shaped this implementation and are worth knowing before changing
+Five constraints shaped this implementation and are worth knowing before changing
 it. For the reasoning behind the memory model itself — what gets stored and why —
 see [DESIGN.md](DESIGN.md).
 
@@ -465,10 +483,10 @@ plugin needs must be listed in `inject` and cannot be discovered later.
 ### Where the two tiers get their location
 
 The **project tier** takes the session's own recorded directory: the `session/event`
-payload carries a `header` with a validated absolute `cwd`, and that is the only
-source that is always right. Resolved through a getter, so a host that switches
-projects without restarting the plugin follows along and drops the stale cache;
-nothing is cached at `apply` time.
+payload carries a `header` with the session's `cwd`, and that is the only source
+that is always right. Resolved through a getter, so a host that switches projects
+without restarting the plugin follows along and drops the stale cache; nothing is
+cached at `apply` time.
 
 Two measured facts make this the only defensible choice. `ctx.get('cwd')` is not a
 service on any host tried — it returns `undefined` even with services injected, so
@@ -593,13 +611,16 @@ hook and no SDK on the module graph.
   is fully automatic. Without one, the fallback needs `consolidationRouteProvider` +
   `consolidationRouteModel`, or the session's logged `request/header` route; with
   neither, consolidation is skipped rather than guessing a model.
-- **Consolidation runs in-process and is not queued.** One run per session at a
-  time; a crash mid-run loses that run's changes, never a committed store.
-- **Concurrent writers are refused, not merged.** If another process commits the
-  same tier after this one loaded it (two harness windows on one project, say),
-  the write is refused with `MEMORY_STORE_CONFLICT` and the stale cache is
-  dropped, rather than silently overwriting the other writer's entries. Hand
-  edits that do not bump `revision` are still invisible until a `refresh()`.
+- **Consolidation runs in-process, one run per session at a time.** A turn that
+  closes while a run is active is queued and run afterward; a crash mid-run
+  loses that run's uncommitted changes, never a committed store.
+- **Concurrent writers and manual edits are refused, not merged.** If another
+  process commits the same tier after this one loaded it (two harness windows on
+  one project, say), or the file bytes change outside the plugin — including a
+  hand edit that does not bump `revision` — the write is refused with
+  `MEMORY_STORE_CONFLICT` and the stale cache is dropped, rather than silently
+  overwriting the other writer's or the user's edits. Re-read and retry after a
+  conflict.
 - **The gate is a heuristic over text.** It reads user and assistant text only; it
   cannot see whether a turn was *important*, just whether it *sounded* durable.
 - **No automatic merge of near-identical entries.** Two differently-worded versions

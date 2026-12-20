@@ -37,7 +37,7 @@
 | 部件 | 行为 |
 | --- | --- |
 | **两层记忆** | `user`（`$DSH_HOME/memory/`）记“这个人是谁”；`project`（`<cwd>/.dsh-memory/`）记这个仓库的约定与决策。 |
-| **工具** | `memory_add`、`memory_update`、`memory_delete`、`memory_list`、`memory_search`、`memory_status`，以及用于裁决冲突、回滚和带库出行的 `memory_conflicts`、`memory_arbitrate`、`memory_snapshot`、`memory_restore`、`memory_export`。`memory_add` 支持可选 `subject` 与 `key`（`memory_update` 也可改两者），同 `(subject, key)` 的卡片参与冲突裁决；`memory_list` 显示每张卡的户籍与状态；`memory_status` 报告作用域越界和超限恢复状态，但不替你处理。 |
+| **工具** | `memory_add`、`memory_update`、`memory_delete`、`memory_list`、`memory_search`、`memory_status`，以及用于裁决冲突、回滚和带库出行的 `memory_conflicts`、`memory_arbitrate`、`memory_snapshot`、`memory_restore`、`memory_export`。`memory_add` 支持可选 `subject` 与 `key`（`memory_update` 也可改两者），同 `(subject, key)` 的卡片参与冲突裁决；`tier: "auto"` 在可用时优先落到 user 层；`memory_list` 显示每张卡的户籍、状态和 `confidence/origin/source`；`memory_status` 报告作用域越界和超限恢复状态，但不替你处理。 |
 | **注入** | 一个 `systemPrompt` 区段，其 `text` 是**每次装配时求值的 provider**。不往会话历史里写任何东西。 |
 | **轮末整理** | 由一个**受限 child agent** 只通过记忆工具审阅刚结束的那一轮。 |
 | **明文存储** | 库是可读 JSON，可手改、可 git diff；每次改动保留上一版。 |
@@ -60,7 +60,8 @@ dsh plugin --profile web add github:RocoFish/deepseek-memory
 不是推断。真正能去掉这一步的做法就是：提交 `lib/`，并删掉那个条目。`prepublishOnly` 仍然
 会在发布 npm 包时构建，那条路径不影响任何使用者。
 
-贡献者克隆仓库后没有 `lib/`（也可以自行删除），用 `pnpm install && pnpm run build` 构建即可。
+贡献者修改 `src/` 后，请用 `pnpm install && pnpm run build` 重新构建并提交更新后的
+`lib/`；CI 会校验已提交的构建产物与 `src/` 的全新构建是否一致。
 
 **本仓库的开发与审计都以 pnpm 为准，`pnpm-lock.yaml` 是唯一的锁文件。**
 `pnpm-workspace.yaml` 里有只有 pnpm 才会应用的 `overrides`（zod 钉在 4.6.6），
@@ -85,8 +86,7 @@ dsh plugin --profile web add github:RocoFish/deepseek-memory
 | --- | --- |
 | DSH 0.3.x（`startActivation()` + 串行 `agent/created` 事件） | 设计上的**受限 child agent** 路径：插件通过 `startActivation()` 以调用方交付方式启动本地 child，并在 `agent/created` 阶段把它的继承工具收窄为 `memory_*`、用 child 作用域的 persona 遮蔽部署 persona；配置的 provider 必须是本地（`continuable: true`）provider。 |
 | 旧版 0.2 主机（仍提供逐请求 `toolFilter`/`persona` 的 `start()`） | 兼容保留的受限 child 路径。 |
-| 不可用的本地 provider/入口，或任一记忆工具注册失败 | **失败关闭的退化路径**：无工具的直接模型调用，并在加载时告警一次；仍需已配置的 `consolidationRouteProvider`/`consolidationRouteModel`，或会话已学到的模型路由；两者都没有时明确告警并跳过。 |
-| 没有任何开始入口（无 `subagents` 服务或无 `startActivation`/`start`） | **失败关闭的退化路径**：直连模型、不带工具，加载时打一条警告。这是刻意设计而非报错——见[整理是怎么工作的](#整理是怎么工作的)。 |
+| 不可用的本地 provider/入口，或任一记忆工具注册失败 | **失败关闭的退化路径**：无工具的直接模型调用，并在加载时告警一次；仍需已配置的 `consolidationRouteProvider`/`consolidationRouteModel`，或会话已学到的模型路由；两者都没有时明确告警并跳过。这是刻意设计而非报错——见[整理是怎么工作的](#整理是怎么工作的)。 |
 
 如果 DSH 升级后插件管理器把本插件报告为“不兼容 / 异常”，请更新插件而不是
 强行豁免：每个版本的 peer 区间都钉在构建与类型检查所针对的 DSH 线上。
@@ -135,7 +135,7 @@ dsh plugin --profile web add github:RocoFish/deepseek-memory
 
 每一轮都花一次模型调用太浪费——绝大多数轮次里没有任何值得长期保留的东西。闸门是一段
 **本地、确定性**的扫描，只认真正会改变长期记忆的情形：明确要求记住、纠正、长期偏好、
-决策、约束。它**故意偏向漏触发**：漏掉的一次整理会被之后相关的一轮补上；而一个过度
+身份或工具使用事实、决策、长期约束。它**故意偏向漏触发**：漏掉的一次整理会被之后相关的一轮补上；而一个过度
 积极的整理器最终会开始**编造记忆**。想要“每轮必整理”的字面行为，设
 `consolidation: always`。
 
@@ -185,24 +185,30 @@ subagent 的部署也能整理。
   `memory_conflicts`、恢复预览和更新回显）在返回模型前也同样包进
   `<untrusted-data>` 边界。
 - **密钥在写入阶段即被拒绝**。凭据形状文本（GitHub/OpenAI/AWS/Slack token、私钥块）
-  会被 `memory_add` 和 `memory_update` 以 `MEMORY_SECRET_DETECTED` 拒绝；导出端的
-  脱敏继续作为第二道防线。
-- **拒绝而非截断**。加载时的校验对越界存储（条目数量/大小、标签数量/长度）直接
-  拒绝，而不是悄悄保留一个坏掉的前缀。失败模式是**fail-closed**：非法的库会让
-  该层在本次会话中停用并由 `memory_status` 明说，而不是给模型提供一份被任意
-  截断的“关于用户已知事实”的局部视图。
-- **history 不越界**。每层用于备份的 `history/` 目录在写入与清理前都要校验：
-  符号链接、非目录、或任何逃逸出该层的路径一律以 `MEMORY_STORE_ESCAPE` 拒绝，
-  备份文件用独占创建标志写入——预先埋设的符号链接无法把 history 的写入（或删除）
-  重定向到存储目录之外。`snapshots/` 与默认 `exports/` 子目录也做同样的符号链接
-  校验，快照读写、清理和导出写入都不能被重定向到 tier 目录之外。
-- **原子化、串行化且不阻塞宿主的写入**。提交运行在 per-tier 锁文件之下，锁文件记录
-  持有者 PID 和随机 token；等待使用异步 `setTimeout`，不会阻塞宿主事件循环。死进程
-  的锁按 PID 存活状态回收，活进程的锁会被尊重，释放时只删除仍带本次 token 的锁；
-  锁内复检磁盘 revision，写盘前用严格 loader 和文件字节上限做写前自检，再用唯一
-  临时文件 + rename 落盘——任何写路径都不会产出加载器拒绝的状态，也不会留下半个文件。
-- **拒绝丢失更新**。如果本会话加载之后另一个进程提交过同一层，写入会以
-  `MEMORY_STORE_CONFLICT` 被拒绝，而不是静默丢掉对方的条目。并发写入的处理是
+  会在新增、更新和恢复路径上以 `MEMORY_SECRET_DETECTED` 被拒绝；导出端的脱敏继续
+  作为第二道防线。
+- **拒绝而非截断**。加载时的校验会拒绝非法条目和越界存储（条目数量/大小、标签数量/
+  长度、id 长度、`supersedes` 数量与单项长度、`sourceSession` 长度），而不是悄悄
+  丢弃或截断它们。失败模式是**fail-closed**：非法的库会让该层在本次会话中停用并由
+  `memory_status` 明说，而不是给模型提供一份不完整的“关于用户已知事实”的局部视图。
+  合法但超过 `maxEntries` 的库会以**恢复模式**加载：允许提交更新与删除，但新增和
+  重新激活会被拒绝，直到活卡数回到上限以内。
+- **路径始终留在所属层内**。tier 目录、`memory.json`、锁文件、`history/`、
+  `snapshots/` 和默认 `exports/` 都会在每次操作前用 `lstat`/`realpath` 重新校验，
+  而不是信任缓存路径。符号链接、悬空链接、非目录或非普通文件一律以
+  `MEMORY_STORE_ESCAPE` 拒绝；备份文件使用独占创建标志，快照清理只删除重新校验过的
+  快照目录内普通文件。
+- **原子化、串行化且不阻塞宿主的写入**。所有生产写入都经过
+  `MemoryRuntime.commitMutation()`：进程内 per-tier 队列与跨进程锁文件（记录持有者
+  PID 和随机 token）把“校验-修改-验证-写盘”整个序列串行化。等待使用
+  `setTimeout`，不会阻塞宿主事件循环；死进程的锁按 PID 存活状态回收，释放时只删除
+  仍带本次 token 的锁。锁内会重新校验路径、比较磁盘文件与已加载状态、在全新工作
+  store 上执行修改、用严格 loader 和文件字节上限校验序列化结果、写 history，再用唯一
+  临时文件原子 rename；只有 rename 成功后才更新缓存，中断的写入不会留下半个文件。
+- **拒绝丢失更新与手动编辑**。如果本会话加载之后另一个进程提交过同一层，或者文件
+  原始字节在插件之外发生变化（包括保留 `revision` 不变的手动编辑、文件被删除或外部
+  新建文件），写入都会以 `MEMORY_STORE_CONFLICT` 被拒绝，并逐字节保留磁盘上的文件。
+  运行时同时比较磁盘 revision 和加载时原始字节的 SHA-256 指纹。并发写入的处理是
   **拒绝、然后重读**——绝不合并，因为两个模型写出的库做合并，本身又是一个注入面。
 - **整理器读到什么也无法据此行动**。child agent 仅有的工具是 `memory_*`，其余
   工具在提示层移除、在执行层拒绝；DSH 0.3 上用 child 作用域的
@@ -222,10 +228,11 @@ subagent 的部署也能整理。
   省略 `dest` 时创建新的时间戳目录；显式 `dest` 必须位于该根内、路径中没有符号链接
   组件，且为空或尚不存在。文件用独占创建（`wx`），不跟随目标目录内的符号链接；
   `verify` 校验 MANIFEST 路径防止穿越。个人记忆默认排除（`include_user: false`）。
-- **一切有界**。条目数、条目大小、标签数、标签长度、单次请求注入字符数、单次
-  整理改动数、history 备份（每层 20 个 / 5 MiB）、整理墙钟上限，全部有硬顶；资源型
-  配置项钳制到这些硬顶，而不是信任操作者的输入。库不能被养成注入侧的上下文
-  灌爆攻击，history 也不能把磁盘写满。
+- **一切有界**。条目数、条目大小、标签数/长度、id 长度、`supersedes` 数量与单项
+  长度、`sourceSession` 长度、单次请求注入字符数、单次整理改动数、history 备份
+  （每层 20 个 / 5 MiB）、整理墙钟上限，全部有硬顶；资源型配置项钳制到这些硬顶，
+  而不是信任操作者的输入。库不能被养成注入侧的上下文灌爆攻击，history 也不能把
+  磁盘写满。
 - **永不静默降级**。打包规则（`lib/` 零裸导入）由测试强制而不是靠约定，因为一条
   在真实安装上永远不触发的“优雅降级”，正是功能在插件报告健康时悄悄消失的原因。
   插件做不了自己的职责时，应该明说或关闭，绝不带病运行。
@@ -235,8 +242,9 @@ subagent 的部署也能整理。
 - **内容启发式的注入过滤**。对条目文本做正则或分类器筛查，能被任何读得到源码
   的人绕过——本仓库是公开的，即人人可读——还会贩卖虚假安全感，同时偶尔误伤
   合法记忆。上面“包装 + 权威分离”的模型才是真正的防御。
-- **用户确认步骤**。整理器本就设计为无头自动运行；每轮结束都 interrupt 用户来
-  批准一条关于他自己的事实，是本插件要消灭的失败模式。
+- **逐轮用户确认步骤**。整理器本就设计为无头自动运行；每轮结束都 interrupt 用户来
+  批准一条关于他自己的事实，是本插件要消灭的失败模式。授予 `user-confirmed` 信任的
+  路径仍然是明确的 `memory_arbitrate` 裁决。
 - **事实核验**。库存的是对话说了什么（带来源 `origin` 标注），不是什么是真的。
   一条被整理进去的错误事实，其爆炸半径有界（条目小、可 `memory_list` 看见、
   可手改、可 git diff），但不会自动纠正。**审计记忆是用户习惯，不是插件功能。**
@@ -264,7 +272,7 @@ subagent 的部署也能整理。
       "tags": ["build"],
       "createdAt": 1789990000000,
       "updatedAt": 1790000000000,
-      "origin": "consolidator"
+      "origin": "assistant"
     }
   ]
 }
@@ -290,11 +298,12 @@ subagent 的部署也能整理。
 当两张卡回答同一个 `(subject, key)` 时，注入视图只显示胜者——按 scope 层级、再按
 confidence、再按新旧裁决——败者以 **shadowed** 身份留在库里，**绝不删除**。每层还有
 写入时强制的作用域辖权：项目层只存 `project` 卡，用户层只存 `personal-*` 卡。发现
-辖权之外的卡时，`memory_status` 会把它作为 scope violation 报出来，交给你裁决——
-系统只建议，绝不静默改写。`maxEntries` 只计 `active` 与 `disputed` 活卡；被取代和
-归档的卡保留备查，不占额度。
+辖权之外的卡时，`memory_status` 会把它作为 scope violation 报出来、提示词注入会排除
+它、快照恢复也会拒绝它——系统只建议和标记，绝不静默改写。`maxEntries` 只计 `active`
+与 `disputed` 活卡；被取代和归档的卡保留备查，不占额度。
 
-`id` 由文本派生，所以同一个事实重复添加是幂等的，改写也保留身份。`format` 比当前
+`id` 由文本派生，所以活跃事实重复添加是幂等的，改写也保留身份。重新添加一条已归档
+或被取代的事实会重新激活原卡并返回 `Restored`，而不是声称“没有变化”。`format` 比当前
 构建新的文件会被**拒绝**而不是猜着读。格式 1 的文件在加载时自动迁移（每条目按层的
 默认值补登户籍），下一次提交时落盘为格式 2。
 
@@ -318,7 +327,8 @@ confidence、再按新旧裁决——败者以 **shadowed** 身份留在库里�
   任意 topic 卡通常不会进入 prompt，所以确认导入一律进永远可见的 scope），必要时跨层
   搬移。每个动作执行前都会先给整个库打一份 pre-op 快照。
 - `memory_snapshot` / `memory_restore`——可命名的整库还原点。快照拍的是**磁盘上的
-  真身**，存放在用户层（`$DSH_HOME/memory/snapshots/`），绝不落进项目仓库。保留
+  真身**，启用用户层时存放在用户层（`$DSH_HOME/memory/snapshots/`），否则退回项目层，
+  但绝不落进项目仓库内部。保留
   策略：pre-op 留最新 20 份、每日 7 份、每周 4 份、pre-restore 10 份；当天/当周
   的首次会话会自动补每日/每周快照。恢复**必须先预览**：差异按 `added`、`removed`、
   `modified`、`conflicts` 四类分桶——冲突指当前侧在快照**之后**又改过的卡——apply
@@ -334,7 +344,7 @@ confidence、再按新旧裁决——败者以 **shadowed** 身份留在库里�
 
 ## 设计说明
 
-有四条约束塑造了这个实现，改动前值得先知道。记忆模型本身——存什么、为什么——的
+有五条约束塑造了这个实现，改动前值得先知道。记忆模型本身——存什么、为什么——的
 推理见 [DESIGN.zh.md](DESIGN.zh.md)。
 
 **1. `inject` 在 Cordis 中是硬依赖列表，`ctx.get()` 才是带守卫的查找。** 在
@@ -370,9 +380,9 @@ profile 安装能工作的前提。详见下文“产物自包含”。
 
 ### 两层记忆的位置从哪里来
 
-**项目层**取自会话自己记录的目录：`session/event` 的载荷里带着 `header`，其中 `cwd` 是经过
-校验的绝对路径，也是唯一永远正确的来源。它通过 getter 按需解析，所以宿主切换项目时不用重启
-插件也会跟随，并丢弃过期缓存；`apply` 时不缓存任何东西。
+**项目层**取自会话自己记录的目录：`session/event` 的载荷里带着 `header`，其中 `cwd` 记录
+该会话的项目目录，也是唯一永远正确的来源。它通过 getter 按需解析，所以宿主切换项目时不用
+重启插件也会跟随，并丢弃过期缓存；`apply` 时不缓存任何东西。
 
 两个实测事实让这是唯一站得住的选择。第一，`ctx.get('cwd')` 在任何试过的宿主上都不是服务
 ——即使服务已注入也返回 `undefined`，所以那行查找从一开始就是死代码。第二，`process.cwd()`
@@ -475,12 +485,13 @@ ERR_MODULE_NOT_FOUND: Cannot find package '@deepseek-ai/schemastery'
   child 继承会话模型，整理完全自动；没有的话退化路径需要 `consolidationRouteProvider` +
   `consolidationRouteModel`，或会话已记录的 `request/header` 路由；两者都没有时整理会
   **被跳过而不是猜一个模型**。
-- **整理在进程内跑且不排队。** 一个会话同时只跑一次；运行中崩溃只丢那一次改动，
-  不会丢已经提交的库。
-- **并发写入是拒绝而不是合并。** 如果另一个进程在本进程加载之后提交了同一层（比如
-  两个 harness 窗口开在同一个项目上），写入会被拒绝并返回 `MEMORY_STORE_CONFLICT`，
-  同时丢弃过期的缓存，而不是悄悄覆盖另一方的条目。不 bump `revision` 的手改文件在
-  `refresh()` 之前仍然不可见。
+- **整理在进程内运行，一个会话同时只跑一次。** 运行中关闭的轮次会排队并在之后执行；
+  运行中崩溃只丢那一次未提交的改动，不会丢已经提交的库。
+- **并发写入和手动编辑都是拒绝而不是合并。** 如果另一个进程在本进程加载之后提交了
+  同一层（比如两个 harness 窗口开在同一个项目上），或者文件原始字节在插件之外发生
+  变化——包括不 bump `revision` 的手动编辑——写入会被拒绝并返回
+  `MEMORY_STORE_CONFLICT`，同时丢弃过期缓存，而不是悄悄覆盖另一方或用户自己的编辑。
+  发生冲突后需要重新读取再重试。
 - **闸门是文本启发式。** 它只看用户与助手的文本，判断不了一轮是否**重要**，只能判断
   它是否**听起来**留下了可沉淀的东西。
 - **不自动合并近似条目。** 同一事实的两种措辞在盘上仍是两条。当它们回答同一个
