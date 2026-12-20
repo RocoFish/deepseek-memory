@@ -213,8 +213,15 @@ The guarantees that hold on `main`:
   transcript are untrusted data. The wrapper tags themselves are stripped from
   entry text at write time — on `memory_add` *and* on `memory_update` — so a
   stored entry cannot forge the closing tag, break out of its own container, and
-  promote itself to a system instruction. Nothing remembered is ever executed as
-  a command, and no tool result from a memory read is shaped like one.
+  promote itself to a system instruction. Memory tool results (`memory_list`,
+  `memory_search`, `memory_conflicts`, restore previews, and update echoes) are
+  wrapped in the same `<untrusted-data>` boundary before the model sees them.
+  Nothing remembered is ever executed as a command, and no tool result from a
+  memory read is shaped like one.
+- **Secrets are refused at write time.** Credential-shaped text (GitHub/OpenAI/
+  AWS/Slack tokens, private-key blocks) is rejected by `memory_add` and
+  `memory_update` with `MEMORY_SECRET_DETECTED`; export keeps its independent
+  redaction as a second line of defence.
 - **Refuse, don't truncate.** Load-time validation rejects out-of-bounds stores
   (entry count/size, tag count/length) instead of silently keeping a broken prefix.
   The failure mode is fail-closed: an invalid store disables that tier for the
@@ -338,6 +345,13 @@ Format 2 gives every card a *household registration* on top of its text:
 - `status` — `active`, `superseded`, `archived`, or `disputed`.
 - `confidence` — `user-confirmed`, `high`, `medium`, or `low`.
 - `source` — `user`, `assistant`, `dream`, or `import`.
+- `origin` — `user`, `assistant`, or `consolidator`. Main-model writes are
+  `assistant` / `high` / `assistant`; consolidator writes are `medium` /
+  `assistant`; only an explicit `memory_arbitrate` ruling becomes
+  `user-confirmed` / `user`. Rewriting text through `memory_update` resets that
+  trust instead of inheriting an earlier confirmation. `auto` tier defaults to
+  the user tier when available, so unreviewed personal facts do not land in a
+  project repository.
 - `supersedes` — ids of the cards this one superseded, so every arbitration stays
   replayable.
 

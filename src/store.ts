@@ -21,6 +21,7 @@
  * @module deepseek-memory/store
  */
 import { createHash } from 'node:crypto'
+import { containsSecret, firstSecretKind } from './secrets.ts'
 
 /** Hard ceiling on entry count per tier. Small on purpose; see the module doc. */
 export const DEFAULT_MAX_ENTRIES = 50
@@ -33,6 +34,15 @@ export const MAX_TAGS_PER_ENTRY = 32
 
 /** Hard ceiling on one tag's length, in Unicode code points. */
 export const MAX_TAG_CHARS = 64
+
+/** Hard ceiling on one card id's length, in Unicode code points. */
+export const MAX_ID_CHARS = 64
+
+/** Hard ceiling on the supersedes chain length. */
+export const MAX_SUPERSEDES = 32
+
+/** Hard ceiling on a stored source-session id. */
+export const MAX_SOURCE_SESSION_CHARS = 128
 
 /**
  * Current on-disk format. A newer file is refused rather than misread.
@@ -106,7 +116,7 @@ export interface MemoryEntry {
   /** Last modification time, epoch milliseconds. */
   readonly updatedAt: number
   /** How the entry last changed, for audit and for the UI. */
-  readonly origin: 'user' | 'consolidator'
+  readonly origin: 'user' | 'assistant' | 'consolidator'
   /** The session that produced the entry, when known. */
   readonly sourceSession?: string
 }
@@ -149,9 +159,10 @@ export function normalizeEntryText(value: string): string {
     // an attribute, or a newline before the bracket.
     .replace(/<\/?\s*system-reminder\b[^>]*>/gi, ' ')
     .replace(/<\/?\s*untrusted-data\b[^>]*>/gi, ' ')
+    // Control characters (including bare CR, NUL, and Unicode line/paragraph
+    // separators) become spaces before whitespace is collapsed.
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
     .replace(/[ \t\u00a0]+/g, ' ')
-    .replace(/\s*\n\s*/g, ' ')
-    .replace(/\n{2,}/g, '\n')
     .trim()
 }
 
@@ -182,6 +193,53 @@ function normalizeStatus(value: unknown): MemoryStatus {
   return value === 'superseded' || value === 'archived' || value === 'disputed' ? value : 'active'
 }
 
+/** Normalize one origin value; unknown values degrade to consolidator. */
+function normalizeOrigin(value: unknown): MemoryEntry['origin'] {
+  return value === 'user' || value === 'assistant' ? value : 'consolidator'
+}
+
+/** Default confidence/source for a write from one origin. */
+function defaultProvenance(origin: MemoryEntry['origin']): { confidence: MemoryConfidence; source: MemorySource } {
+  if (origin === 'user') return { confidence: 'user-confirmed', source: 'user' }
+  if (origin === 'assistant') return { confidence: 'high', source: 'assistant' }
+  return { confidence: 'medium', source: 'assistant' }
+}
+
+/** Validate a bounded readonly list of ids, such as supersedes. */
+function validateIdList(value: unknown, source: string): string[] {
+  if (!Array.isArray(value)) return []
+  if (value.length > MAX_SUPERSEDES) {
+    throw new MemoryError(
+      `memory store at ${source} has a supersedes list longer than ${MAX_SUPERSEDES} ids.`,
+      'MEMORY_STORE_MALFORMED',
+    )
+  }
+  const result: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    if (item === '' || codePointLength(item) > MAX_ID_CHARS) {
+      throw new MemoryError(
+        `memory store at ${source} has an invalid supersedes id; ids are limited to ${MAX_ID_CHARS} characters.`,
+        'MEMORY_STORE_MALFORMED',
+      )
+    }
+    result.push(item)
+  }
+  return result
+}
+
+/** Validate an explicitly supplied id. */
+function validateId(value: string, source: string): string {
+  const trimmed = value.trim()
+  if (trimmed === '' || codePointLength(trimmed) > MAX_ID_CHARS) {
+    throw new MemoryError(
+      `memory store at ${source} has an invalid entry id; ids must be 1-${MAX_ID_CHARS} characters.`,
+      'MEMORY_STORE_MALFORMED',
+    )
+  }
+  return trimmed
+}
+
 /** Normalize one confidence value. */
 function normalizeConfidence(value: unknown): MemoryConfidence {
   return value === 'user-confirmed' || value === 'medium' || value === 'low' ? value : 'high'
@@ -210,7 +268,7 @@ export function migrateV1Entry(entry: {
   tags: string[]
   createdAt: number
   updatedAt: number
-  origin: 'user' | 'consolidator'
+  origin: MemoryEntry['origin']
   sourceSession?: string
 }, tier: MemoryTier): MemoryEntry {
   const scope: MemoryScope = tier === 'project' ? 'project' : 'personal-global'
@@ -417,16 +475,31 @@ export class MemoryStore {
     }
     // Whole-file bounds are enforced on load, not just on write: a hand-edited
     // or externally corrupted file must not bloat memory or blow the injection
-    // budget the moment it is read. Refusing keeps the entries intact on disk
-    // for the user to fix, and `memory_status` reports the refusal. The count
-    // is over entries that survived filtering, because unusable junk is dropped
-    // anyway and must not consume the budget.
+    // budget the moment it is read. Malformed entries are refused instead of
+    // silently dropped, because the next write would otherwise erase them from
+    // disk without anyone seeing what was lost.
     const loaded: MemoryEntry[] = []
-    for (const candidate of file.entries) {
-      if (candidate === null || typeof candidate !== 'object') continue
+    for (const [index, candidate] of file.entries.entries()) {
+      if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
+        throw new MemoryError(
+          `memory store at ${source} has a non-object entry at index ${index}.`,
+          'MEMORY_STORE_MALFORMED',
+        )
+      }
       const entry = candidate as Partial<MemoryEntry>
-      if (typeof entry.text !== 'string' || entry.text.trim() === '') continue
+      if (typeof entry.text !== 'string') {
+        throw new MemoryError(
+          `memory store at ${source} has an entry without text at index ${index}.`,
+          'MEMORY_STORE_MALFORMED',
+        )
+      }
       const text = normalizeEntryText(entry.text)
+      if (text === '') {
+        throw new MemoryError(
+          `memory store at ${source} has an empty entry at index ${index}.`,
+          'MEMORY_STORE_MALFORMED',
+        )
+      }
       const length = codePointLength(text)
       if (length > this.#limits.maxEntryChars) {
         throw new MemoryError(
@@ -434,22 +507,37 @@ export class MemoryStore {
           'MEMORY_STORE_MALFORMED',
         )
       }
+      if (entry.id !== undefined && (typeof entry.id !== 'string' || entry.id.trim() === '')) {
+        throw new MemoryError(
+          `memory store at ${source} has an entry with an invalid id at index ${index}.`,
+          'MEMORY_STORE_MALFORMED',
+        )
+      }
+      const id = typeof entry.id === 'string' ? validateId(entry.id, source) : entryId(text)
+      if (entry.sourceSession !== undefined) {
+        if (typeof entry.sourceSession !== 'string'
+          || codePointLength(entry.sourceSession) > MAX_SOURCE_SESSION_CHARS) {
+          throw new MemoryError(
+            `memory store at ${source} has a sourceSession longer than ${MAX_SOURCE_SESSION_CHARS} characters or not a string.`,
+            'MEMORY_STORE_MALFORMED',
+          )
+        }
+      }
       const tags = validateTags(Array.isArray(entry.tags) ? entry.tags.filter(tag => typeof tag === 'string') : [], source)
-      const origin: MemoryEntry['origin'] = entry.origin === 'user' ? 'user' : 'consolidator'
+      const origin = normalizeOrigin(entry.origin)
       if (file.format === 1) {
         loaded.push(migrateV1Entry({
-          id: entry.id,
+          id,
           text,
           tags,
           createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : 0,
           updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : 0,
           origin,
-          ...(typeof entry.sourceSession === 'string' ? { sourceSession: entry.sourceSession } : {}),
+          ...(entry.sourceSession === undefined ? {} : { sourceSession: entry.sourceSession }),
         }, this.tier))
         continue
       }
       const scope = normalizeScope(entry.scope, this.tier === 'project' ? 'project' : 'personal-global')
-      const id = typeof entry.id === 'string' && entry.id !== '' ? entry.id : entryId(text)
       loaded.push({
         id,
         scope,
@@ -459,14 +547,12 @@ export class MemoryStore {
         status: normalizeStatus(entry.status),
         confidence: normalizeConfidence(entry.confidence),
         source: normalizeSource(entry.source, origin),
-        supersedes: Array.isArray(entry.supersedes)
-          ? entry.supersedes.filter((item): item is string => typeof item === 'string')
-          : [],
+        supersedes: validateIdList(entry.supersedes, source),
         tags,
         createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : 0,
         updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : 0,
         origin,
-        ...(typeof entry.sourceSession === 'string' ? { sourceSession: entry.sourceSession } : {}),
+        ...(entry.sourceSession === undefined ? {} : { sourceSession: entry.sourceSession }),
       })
     }
     // The entry cap binds live cards only: superseded and archived cards are
@@ -512,6 +598,13 @@ export class MemoryStore {
         'MEMORY_ENTRY_TOO_LONG',
       )
     }
+    if (containsSecret(normalized)) {
+      throw new MemoryError(
+        `a memory entry cannot store credential-shaped text (${firstSecretKind(normalized) ?? 'secret'}). `
+        + 'Store where the credential lives, not the credential itself.',
+        'MEMORY_SECRET_DETECTED',
+      )
+    }
     return normalized
   }
 
@@ -538,11 +631,39 @@ export class MemoryStore {
     confidence?: MemoryConfidence
     source?: MemorySource
     supersedes?: readonly string[]
-  }): { entry: MemoryEntry; created: boolean } {
+  }): { entry: MemoryEntry; created: boolean; restored: boolean } {
     const text = this.#validateText(input.text)
     const id = entryId(text)
-    const existing = this.#entries.find(entry => sameFact(entry, text, id))
-    if (existing !== undefined) return { entry: existing, created: false }
+    const duplicate = this.#entries.find(entry => entry.text.trim().toLowerCase() === text.trim().toLowerCase())
+    if (duplicate !== undefined) {
+      if (duplicate.status === 'active' || duplicate.status === 'disputed') {
+        return { entry: duplicate, created: false, restored: false }
+      }
+      // A dead card with the same fact is reactivated instead of silently
+      // reporting "already remembered" while leaving an archived version dead.
+      if (this.liveCount >= this.#limits.maxEntries) {
+        throw new MemoryError(
+          `this memory tier already holds its maximum of ${this.#limits.maxEntries} live entries, so archived card ${duplicate.id} cannot be reactivated. Remove or archive another card first.`,
+          'MEMORY_STORE_FULL',
+        )
+      }
+      const provenance = defaultProvenance(input.origin)
+      const revived: MemoryEntry = {
+        ...duplicate,
+        text,
+        status: 'active',
+        confidence: input.confidence ?? provenance.confidence,
+        source: input.source ?? provenance.source,
+        origin: input.origin,
+        tags: input.tags === undefined ? duplicate.tags : validateTags(input.tags, 'a restored memory entry'),
+        updatedAt: input.now,
+        ...(input.sourceSession === undefined ? {} : { sourceSession: input.sourceSession }),
+      }
+      this.#entries[this.#entries.indexOf(duplicate)] = revived
+      this.#revision += 1
+      this.#updatedAt = input.now
+      return { entry: revived, created: false, restored: true }
+    }
     const idCollision = this.#entries.find(entry => entry.id === id)
     if (idCollision !== undefined) {
       throw new MemoryError(
@@ -571,6 +692,7 @@ export class MemoryStore {
       )
     }
 
+    const provenance = defaultProvenance(input.origin)
     const entry: MemoryEntry = {
       id,
       scope,
@@ -578,8 +700,8 @@ export class MemoryStore {
       key: normalizeLabel(input.key, id),
       text,
       status: 'active',
-      confidence: input.confidence ?? (input.origin === 'user' ? 'user-confirmed' : 'medium'),
-      source: input.source ?? (input.origin === 'user' ? 'user' : 'assistant'),
+      confidence: input.confidence ?? provenance.confidence,
+      source: input.source ?? provenance.source,
       supersedes: input.supersedes ?? [],
       tags: validateTags(input.tags ?? [], 'a new memory entry'),
       createdAt: input.now,
@@ -590,7 +712,7 @@ export class MemoryStore {
     this.#entries.push(entry)
     this.#revision += 1
     this.#updatedAt = input.now
-    return { entry, created: true }
+    return { entry, created: true, restored: false }
   }
 
   /**
@@ -604,6 +726,8 @@ export class MemoryStore {
     subject?: string
     key?: string
     origin: MemoryEntry['origin']
+    confidence?: MemoryConfidence
+    source?: MemorySource
     now: number
   }): MemoryEntry {
     const index = this.#entries.findIndex(entry => entry.id === input.id)
@@ -626,12 +750,18 @@ export class MemoryStore {
         'MEMORY_ENTRY_DUPLICATE',
       )
     }
+    const textChanged = text !== current.text
+    const provenance = textChanged
+      ? defaultProvenance(input.origin)
+      : { confidence: current.confidence, source: current.source }
     const updated: MemoryEntry = {
       ...current,
       text,
       subject: input.subject === undefined ? current.subject : normalizeLabel(input.subject, current.subject),
       key: input.key === undefined ? current.key : normalizeLabel(input.key, current.key),
       tags: input.tags === undefined ? current.tags : validateTags(input.tags, 'the updated memory entry'),
+      confidence: input.confidence ?? provenance.confidence,
+      source: input.source ?? provenance.source,
       updatedAt: input.now,
       origin: input.origin,
     }
@@ -675,6 +805,7 @@ export class MemoryStore {
     scope?: MemoryScope
     status?: MemoryStatus
     confidence?: MemoryConfidence
+    source?: MemorySource
     supersedes?: readonly string[]
     origin: MemoryEntry['origin']
     now: number
@@ -708,6 +839,7 @@ export class MemoryStore {
       scope,
       status: nextStatus,
       confidence: input.confidence ?? current.confidence,
+      source: input.source ?? current.source,
       supersedes: input.supersedes ?? current.supersedes,
       updatedAt: input.now,
       origin: input.origin,
@@ -729,6 +861,12 @@ export class MemoryStore {
    * into a second loss. Every other caller must use the validated paths.
    */
   upsertRestored(entry: MemoryEntry): void {
+    if (containsSecret(entry.text)) {
+      throw new MemoryError(
+        'restoring this card would write credential-shaped text into memory; refusing to restore it.',
+        'MEMORY_SECRET_DETECTED',
+      )
+    }
     const index = this.#entries.findIndex(existing => existing.id === entry.id)
     const next = index === -1
       ? [...this.#entries, entry]

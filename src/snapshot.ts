@@ -28,6 +28,7 @@ import {
   removeSafeFile,
   resolveExistingPath,
 } from './path-guard.ts'
+import { detectScopeViolation } from './scope.ts'
 import type { MemoryTier, StoreFile } from './store.ts'
 import { MemoryError, MemoryStore } from './store.ts'
 
@@ -339,6 +340,13 @@ export function loadSnapshot(runtime: MemoryRuntime, id: string, projectDir?: st
     }
     const store = new MemoryStore(tierName, runtime.storeLimits())
     store.load(tierFile, `snapshot ${id} (${tierName} tier)`)
+    const violations = store.entries().filter(entry => detectScopeViolation(entry, tierName))
+    if (violations.length > 0) {
+      throw new MemoryError(
+        `snapshot at ${file} holds ${violations.length} card(s) whose scope does not belong in the ${tierName} tier (${violations.map(entry => entry.id).join(', ')}). Refusing to restore an invalid tier snapshot.`,
+        'MEMORY_SCOPE_VIOLATION',
+      )
+    }
     tiers[tierName] = { ...(tierFile as StoreFile), entries: store.entries() }
   }
   return parsed as SnapshotFile

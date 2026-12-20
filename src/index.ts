@@ -26,12 +26,12 @@ import type { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 // environment candidates (USERPROFILE, HOMEDRIVE/HOMEPATH) simply never match
 // on POSIX, which is the correct outcome there.
 import { randomUUID } from 'node:crypto'
-import { dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { resolveConfig, type MemoryConfig } from './config.ts'
 import { consolidateTurn, type TurnCapture } from './consolidate.ts'
 import { createMemoryUserMessage } from './message.ts'
 import { MEMORY_SECTION, MEMORY_SECTION_ORDER, renderMemory, type TierView } from './prompt.ts'
-import { resolveEffective } from './scope.ts'
+import { detectScopeViolation, resolveEffective } from './scope.ts'
 import { maybeAutoSnapshot } from './snapshot.ts'
 import { MemoryRuntime } from './runtime.ts'
 import { MemoryError, type MemoryEntry, type MemoryTier } from './store.ts'
@@ -318,17 +318,22 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
           // key) exists in several layers, the project value wins and the
           // shadowed copies are not injected as if they were separate facts.
           // Only cards that resolution actually put in force are injected:
-          // imported, superseded, archived, and out-of-subject personal-topic
-          // cards are excluded by `resolveEffective` and must stay out of the
-          // prompt. The stored cards stay untouched — this filters the view.
+          // imported, superseded, archived, scope-violating, and out-of-subject
+          // personal-topic cards are excluded and must stay out of the prompt.
+          // The project directory's basename is the one subject the plugin can
+          // establish for a request without asking the user.
+          const subjects = projectDir === undefined ? undefined : [basename(projectDir)]
+          const eligible = stores.flatMap(({ tier, store }) =>
+            store.entries().filter(entry => !detectScopeViolation(entry, tier)))
           const effective = new Set(
-            resolveEffective(stores.flatMap(({ store }) => store.entries()))
-              .groups.map(group => group.effective.id),
+            resolveEffective(eligible, subjects === undefined ? {} : { subjects })
+              .groups.map(group => group.effective),
           )
           const views: TierView[] = stores.map(({ tier, store }) => ({
             tier,
             label: TIER_LABELS[tier],
-            entries: store.entries().filter((entry: MemoryEntry) => effective.has(entry.id)),
+            entries: store.entries().filter((entry: MemoryEntry) =>
+              !detectScopeViolation(entry, tier) && effective.has(entry)),
           }))
           return renderMemory(views, config.injectChars).text
         } catch (error) {
@@ -400,9 +405,10 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
     const contribution = eventText(event)
     if (contribution === undefined) return
     if (contribution.role === 'user') {
-      // A new user message opens a turn: fold the previous turn's capture away
-      // whenever any user text exists, even if the assistant produced none.
-      if (state.user.length > 0) {
+      // A new turn begins only after the previous one has assistant output or
+      // has already been consumed. Consecutive user messages in the same turn
+      // are accumulated instead of discarding all but the last one.
+      if (state.user.length > 0 && (state.assistant.length > 0 || state.consumed)) {
         state.turnsSinceRun += 1
         state.user = []
         state.assistant = []

@@ -181,7 +181,12 @@ subagent 的部署也能整理。
   会清洗伪造的包装标签，child 人设与退化路径的系统提示都明确声明：记忆列表和
   transcript 都是不可信数据。包装标签本身在写入时即从条目文本里剥除——
   `memory_add` 和 `memory_update` **都剥**——所以已存的条目无法伪造闭合标签、
-  突破自身容器、自我升格为系统指令。
+  突破自身容器、自我升格为系统指令。记忆工具结果（`memory_list`、`memory_search`、
+  `memory_conflicts`、恢复预览和更新回显）在返回模型前也同样包进
+  `<untrusted-data>` 边界。
+- **密钥在写入阶段即被拒绝**。凭据形状文本（GitHub/OpenAI/AWS/Slack token、私钥块）
+  会被 `memory_add` 和 `memory_update` 以 `MEMORY_SECRET_DETECTED` 拒绝；导出端的
+  脱敏继续作为第二道防线。
 - **拒绝而非截断**。加载时的校验对越界存储（条目数量/大小、标签数量/长度）直接
   拒绝，而不是悄悄保留一个坏掉的前缀。失败模式是**fail-closed**：非法的库会让
   该层在本次会话中停用并由 `memory_status` 明说，而不是给模型提供一份被任意
@@ -275,6 +280,11 @@ subagent 的部署也能整理。
 - `status`——`active`、`superseded`、`archived` 或 `disputed`。
 - `confidence`——`user-confirmed`、`high`、`medium` 或 `low`。
 - `source`——`user`、`assistant`、`dream` 或 `import`。
+- `origin`——`user`、`assistant` 或 `consolidator`。主模型写入是 `assistant` /
+  `high` / `assistant`；整理器写入是 `medium` / `assistant`；只有经过
+  `memory_arbitrate` 的明确裁决才会成为 `user-confirmed` / `user`。通过
+  `memory_update` 改写文本会重置信任等级，而不是继承旧的用户确认。`auto` 层在可用时
+  默认落到 user 层，避免未经审阅的个人事实进入项目仓库。
 - `supersedes`——本卡取代的那些卡的 id，每次裁决都可回放。
 
 当两张卡回答同一个 `(subject, key)` 时，注入视图只显示胜者——按 scope 层级、再按
@@ -304,8 +314,8 @@ confidence、再按新旧裁决——败者以 **shadowed** 身份留在库里�
   `user-confirmed`，活竞争者降为 `superseded`（保留不删），胜者把败者 id 记进自己
   的 `supersedes`，裁决日后可回放。`merge` 把多张卡并为一张新卡。`mark-wrong`
   把卡归档（留档备查）。`confirm-import` 把 imported 卡转入正式 scope（只有
-  `project` 和 `personal-global` 两种目标：prompt 注入不传 subjects，`personal-topic`
-  卡占了注入额度却永远不进 prompt，所以确认导入一律进永远可见的 scope），必要时跨层
+  `project` 和 `personal-global` 两种目标：prompt 注入只能从项目目录名推导 subject，
+  任意 topic 卡通常不会进入 prompt，所以确认导入一律进永远可见的 scope），必要时跨层
   搬移。每个动作执行前都会先给整个库打一份 pre-op 快照。
 - `memory_snapshot` / `memory_restore`——可命名的整库还原点。快照拍的是**磁盘上的
   真身**，存放在用户层（`$DSH_HOME/memory/snapshots/`），绝不落进项目仓库。保留

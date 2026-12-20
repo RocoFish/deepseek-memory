@@ -6,6 +6,12 @@ export declare const DEFAULT_MAX_ENTRY_CHARS = 500;
 export declare const MAX_TAGS_PER_ENTRY = 32;
 /** Hard ceiling on one tag's length, in Unicode code points. */
 export declare const MAX_TAG_CHARS = 64;
+/** Hard ceiling on one card id's length, in Unicode code points. */
+export declare const MAX_ID_CHARS = 64;
+/** Hard ceiling on the supersedes chain length. */
+export declare const MAX_SUPERSEDES = 32;
+/** Hard ceiling on a stored source-session id. */
+export declare const MAX_SOURCE_SESSION_CHARS = 128;
 /**
  * Current on-disk format. A newer file is refused rather than misread.
  *
@@ -66,7 +72,7 @@ export interface MemoryEntry {
     /** Last modification time, epoch milliseconds. */
     readonly updatedAt: number;
     /** How the entry last changed, for audit and for the UI. */
-    readonly origin: 'user' | 'consolidator';
+    readonly origin: 'user' | 'assistant' | 'consolidator';
     /** The session that produced the entry, when known. */
     readonly sourceSession?: string;
 }
@@ -114,7 +120,7 @@ export declare function migrateV1Entry(entry: {
     tags: string[];
     createdAt: number;
     updatedAt: number;
-    origin: 'user' | 'consolidator';
+    origin: MemoryEntry['origin'];
     sourceSession?: string;
 }, tier: MemoryTier): MemoryEntry;
 /**
@@ -216,6 +222,7 @@ export declare class MemoryStore {
     }): {
         entry: MemoryEntry;
         created: boolean;
+        restored: boolean;
     };
     /**
      * Replace one entry's text and tags, keeping its identity and creation time.
@@ -228,6 +235,8 @@ export declare class MemoryStore {
         subject?: string;
         key?: string;
         origin: MemoryEntry['origin'];
+        confidence?: MemoryConfidence;
+        source?: MemorySource;
         now: number;
     }): MemoryEntry;
     /**
@@ -251,6 +260,7 @@ export declare class MemoryStore {
         scope?: MemoryScope;
         status?: MemoryStatus;
         confidence?: MemoryConfidence;
+        source?: MemorySource;
         supersedes?: readonly string[];
         origin: MemoryEntry['origin'];
         now: number;

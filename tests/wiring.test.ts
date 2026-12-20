@@ -334,6 +334,24 @@ test('a closed turn with a durable signal starts a narrowed DSH 0.3 child agent'
   } finally { started.restore(); started.dispose(); handle.cleanup() }
 })
 
+test('multiple user messages in one turn all reach the consolidator', async () => {
+  const handle = makeCtx()
+  const started = await start(handle)
+  try {
+    handle.emitSession('session-1', routeEvent('deepseek-official', 'deepseek-flash'))
+    handle.emitSession('session-1', userEvent('记住第一件事 FIRST_USER_TEXT', 1))
+    handle.emitSession('session-1', userEvent('还有第二件事 SECOND_USER_TEXT', 2))
+    handle.emitSession('session-1', assistantEvent('好，都记下了。', 3))
+    handle.emitStatus('session-1')
+    await settle()
+
+    assert.equal(handle.childCalls.length, 1, 'one consolidation run should cover the turn')
+    const promptText = (handle.childCalls[0]!.prompt as { text: string }[])[0]!.text
+    assert.match(promptText, /FIRST_USER_TEXT/, 'the first user message must not be dropped')
+    assert.match(promptText, /SECOND_USER_TEXT/, 'the later user message must also be present')
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
 test('a running status transition does not trigger consolidation', async () => {
   const handle = makeCtx()
   const started = await start(handle)
@@ -553,6 +571,7 @@ test('memory injection shows only cards that resolution put in force', async () 
       card('import1', 'IMPORTED_HIDDEN', { scope: 'imported' }),
       card('archiv1', 'ARCHIVED_HIDDEN', { status: 'archived' }),
       card('supers1', 'SUPERSEDED_HIDDEN', { status: 'superseded' }),
+      card('viol001', 'SCOPE_VIOLATION_HIDDEN', { scope: 'personal-global' }),
     ],
   }))
   writeFileSync(join(handle.root, 'home', 'memory', 'memory.json'), JSON.stringify({
@@ -562,16 +581,19 @@ test('memory injection shows only cards that resolution put in force', async () 
     updatedAt: 1,
     entries: [
       card('topic01', 'TOPIC_HIDDEN', { scope: 'personal-topic', subject: 'some-topic' }),
+      card('topic02', 'TOPIC_VISIBLE', { scope: 'personal-topic', subject: 'project' }),
     ],
   }))
   const started = await start(handle)
   try {
     const rendered = handle.renderSection()
     assert.match(rendered, /ACTIVE_VISIBLE/)
+    assert.match(rendered, /TOPIC_VISIBLE/, 'a personal-topic card enters when its subject matches the project in play')
     assert.doesNotMatch(rendered, /IMPORTED_HIDDEN/, 'imported cards never affect answers')
     assert.doesNotMatch(rendered, /ARCHIVED_HIDDEN/)
     assert.doesNotMatch(rendered, /SUPERSEDED_HIDDEN/)
-    assert.doesNotMatch(rendered, /TOPIC_HIDDEN/, 'personal-topic cards are gated by subjects, which injection does not pass')
+    assert.doesNotMatch(rendered, /SCOPE_VIOLATION_HIDDEN/, 'cards violating their tier scope never inject')
+    assert.doesNotMatch(rendered, /TOPIC_HIDDEN/, 'personal-topic cards for other subjects stay hidden')
   } finally { started.restore(); started.dispose(); handle.cleanup() }
 })
 

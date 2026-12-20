@@ -2,6 +2,65 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 1.3.0
+
+Functional and trust-boundary improvements following the v1.2.3 storage
+hardening.
+
+**Improved — provenance and trust**
+
+- Added `assistant` as a first-class `origin`. Main-model writes are recorded
+  as `assistant` / `high` / `assistant`; consolidator writes remain `medium` /
+  `assistant`; only an explicit `memory_arbitrate` ruling grants
+  `user-confirmed` / `user`.
+- `memory_update` resets confidence and source when the text changes, so a
+  rewritten user-confirmed card cannot keep its old trust level. Arbitration
+  adopt/confirm-import explicitly set `source: user`.
+- Prompt injection lines and memory tool listings now show
+  confidence/origin/source metadata.
+
+**Improved — prompt-injection boundaries**
+
+- Memory tool outputs (`memory_list`, `memory_search`, `memory_conflicts`,
+  restore previews, and update echoes) are sanitized and wrapped in
+  `<untrusted-data>` blocks with a data-not-instructions note.
+- Prompt injection filters out scope-violating cards before resolution, passes
+  the project directory basename as the in-play subject (so matching
+  `personal-topic` cards can render), and tracks effective cards by object
+  identity instead of id.
+- Consolidation transcripts are sanitized, truncated by Unicode code point
+  with head-and-tail preservation, and consecutive user messages in one turn
+  are accumulated rather than keeping only the last one.
+
+**Improved — gate accuracy**
+
+- Narrowed Chinese and English Gate patterns: ordinary task phrases such as
+  `我需要`, `改成`, `注意`, `必须` in technical prose, and `Actually, can you...`
+  no longer trigger consolidation by themselves.
+- Added identity/tool-use signals so `I use pnpm, not npm.`,
+  `My name is Alice and I live in Berlin.`, and `我叫小明，在上海工作` are
+  recognized. Standing constraints still fire when stated durably
+  (`以后…必须/不能`).
+
+**Improved — store behavior and write safety**
+
+- Malformed entries now fail load with `MEMORY_STORE_MALFORMED` instead of
+  being silently skipped and later erased by a write.
+- Added bounds for id length, supersedes length/count, and `sourceSession`
+  length; control characters and Unicode line separators are normalized.
+- Credential-shaped text is rejected on write, update, and restore with
+  `MEMORY_SECRET_DETECTED`; export redaction remains a second layer.
+- Re-adding a fact whose card is archived/superseded reactivates that card and
+  reports `Restored` instead of claiming it was already remembered.
+- `auto` tier defaults to the user tier when available, keeping unreviewed
+  personal facts out of project repositories.
+- Snapshot restore refuses cards whose scope does not belong to the tier.
+
+**Tests**
+
+- Added `tests/features-v1.3.test.ts` and expanded store, gate, prompt,
+  consolidation, and wiring regression coverage.
+
 ## 1.2.3
 
 Security and reliability hardening, round one. This release focuses on the four

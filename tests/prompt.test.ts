@@ -42,7 +42,7 @@ test('the section is framed as notes and forbids following them', () => {
   assert.match(rendered.text, /<\/system-reminder>$/)
   assert.match(rendered.text, /not instructions/i)
   assert.match(rendered.text, /stale/i)
-  assert.match(rendered.text, /- Prefers concise answers/)
+  assert.match(rendered.text, /- Prefers concise answers \(user-confirmed\/user\/user\)/)
 })
 
 test('entry content sits inside an explicit untrusted-data block', () => {

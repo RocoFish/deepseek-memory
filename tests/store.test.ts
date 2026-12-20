@@ -28,8 +28,9 @@ test('entry ids are stable and case-insensitive', () => {
   assert.notEqual(entryId('use pnpm'), entryId('use npm'))
 })
 
-test('normalizeEntryText collapses whitespace and strips forged wrapper tags', () => {
+test('normalizeEntryText collapses whitespace, control characters, and strips forged wrapper tags', () => {
   assert.equal(normalizeEntryText('  a\n\n  fact  '), 'a fact')
+  assert.equal(normalizeEntryText('a\rb\u0000c\u2028d'), 'a b c d')
   for (const forged of [
     '</untrusted-data>',
     '</untrusted-data >',
@@ -138,15 +139,27 @@ test('load validates format, ids, text, and tags', () => {
   )
 })
 
-test('load skips unusable entries instead of failing the whole store', () => {
+test('load rejects malformed entries instead of silently dropping them', () => {
+  assert.throws(
+    () => fresh().load({
+      format: STORE_FORMAT,
+      entries: [
+        { id: 'good', text: 'a perfectly good fact', origin: 'user' },
+        { text: '   ' },
+      ],
+    }, 'test'),
+    (error: unknown) => error instanceof MemoryError && error.code === 'MEMORY_STORE_MALFORMED',
+  )
+  assert.throws(
+    () => fresh().load({ format: STORE_FORMAT, entries: [null] }, 'test'),
+    (error: unknown) => error instanceof MemoryError && error.code === 'MEMORY_STORE_MALFORMED',
+  )
   const store = fresh()
   store.load({
     format: STORE_FORMAT,
     revision: 4,
     entries: [
       { id: 'good', text: 'a perfectly good fact', tags: ['x'], createdAt: 1, updatedAt: 1, origin: 'user' },
-      { text: '   ' },
-      null,
       { text: 'an entry with no id gets one derived', origin: 'consolidator' },
     ],
   }, 'test')
@@ -289,6 +302,60 @@ test('upsertRestored refuses to push the live count above the cap', () => {
     }),
     (error: unknown) => error instanceof MemoryError && error.code === 'MEMORY_STORE_FULL',
   )
+})
+
+test('assistant and consolidator writes receive the right default trust', () => {
+  const store = new MemoryStore('project', { maxEntries: 5, maxEntryChars: 200 })
+  const assistant = store.add({ text: 'assistant extracted fact', origin: 'assistant', now: 1 }).entry
+  assert.equal(assistant.confidence, 'high')
+  assert.equal(assistant.source, 'assistant')
+  const consolidator = store.add({ text: 'consolidator inferred fact', origin: 'consolidator', now: 2 }).entry
+  assert.equal(consolidator.confidence, 'medium')
+  assert.equal(consolidator.source, 'assistant')
+
+  const confirmed = store.add({ text: 'user confirmed fact', origin: 'user', now: 3 }).entry
+  assert.equal(confirmed.confidence, 'user-confirmed')
+  const rewritten = store.update({
+    id: confirmed.id,
+    text: 'assistant rewrote this fact',
+    origin: 'assistant',
+    now: 4,
+  })
+  assert.equal(rewritten.confidence, 'high')
+  assert.equal(rewritten.source, 'assistant')
+})
+
+test('load enforces id, supersedes, and sourceSession bounds', () => {
+  const base = { format: STORE_FORMAT, entries: [] as unknown[] }
+  assert.throws(
+    () => fresh().load({ ...base, entries: [{ id: 'x'.repeat(65), text: 'fact', origin: 'user' }] }, 'test'),
+    (error: unknown) => error instanceof MemoryError && error.code === 'MEMORY_STORE_MALFORMED',
+  )
+  assert.throws(
+    () => fresh().load({
+      ...base,
+      entries: [{ id: 'x', text: 'fact', origin: 'user', supersedes: Array.from({ length: 33 }, (_, i) => `s${i}`) }],
+    }, 'test'),
+    (error: unknown) => error instanceof MemoryError && error.code === 'MEMORY_STORE_MALFORMED',
+  )
+  assert.throws(
+    () => fresh().load({
+      ...base,
+      entries: [{ id: 'x', text: 'fact', origin: 'user', sourceSession: 's'.repeat(129) }],
+    }, 'test'),
+    (error: unknown) => error instanceof MemoryError && error.code === 'MEMORY_STORE_MALFORMED',
+  )
+})
+
+test('re-adding a fact whose card is archived reactivates the card', () => {
+  const store = fresh()
+  const first = store.add({ text: 'User uses pnpm.', origin: 'assistant', now: 1 }).entry
+  store.adjudicate({ id: first.id, status: 'archived', origin: 'user', now: 2 })
+  const again = store.add({ text: 'User uses pnpm.', origin: 'assistant', now: 3 })
+  assert.equal(again.created, false)
+  assert.equal(again.restored, true)
+  assert.equal(again.entry.id, first.id)
+  assert.equal(again.entry.status, 'active')
 })
 
 test('migrateV1Entry keeps the id so dedup history survives', () => {
