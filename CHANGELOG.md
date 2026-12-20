@@ -2,6 +2,61 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 1.3.1
+
+Follow-up fixes from the v1.3.0 review.
+
+**Fixed — read-side secret redaction**
+
+- Memory text shown to the model is now redacted for credential-shaped strings
+  on every read path: `renderMemory()`, `memory_list`, `memory_search`,
+  `memory_conflicts`, restore previews, update echoes, and the consolidator's
+  current-memory listing. Legacy or hand-edited secrets remain loadable and the
+  raw file on disk is left untouched; only model-facing output is masked.
+
+**Fixed — Gate precision**
+
+- Removed broad Chinese `我用...` and English `I use...` identity triggers.
+  Identity/tool-use signals now require durable phrasing such as `我一直用`,
+  `我默认用`, or comparisons like `I use pnpm, not npm.`
+- Narrowed explicit `请记` to `请记住|请记下|请记得`, and removed standalone
+  `禁止` from the high-weight constraint rule (durable `以后…禁止` still fires).
+
+**Fixed — path validation**
+
+- `DSH_HOME`, the `dshHome` service, session `header.cwd`, host `cwd` service,
+  and tool execution cwd are now accepted only when absolute on the current
+  platform (Windows drive-letter rules included). Relative values are ignored
+  with a load/session warning instead of rooting tiers under the working
+  directory.
+
+**Fixed — lock recovery**
+
+- Lock files now include `createdAt` and, on Linux, the process start time from
+  `/proc/<pid>/stat`. A lock whose PID was reused, or whose age exceeds the
+  five-minute ceiling even with a live PID, is reclaimed; reclaim re-reads the
+  exact lock bytes before unlinking so a newly replaced lock is never deleted.
+
+**Fixed — mutation budget isolation**
+
+- The unscoped 0.2 mutation budget now applies only to calls without an agent
+  id. Calls carrying another agent id no longer consume it or receive
+  consolidator provenance. Multiple ambiguous active budgets with no agent id
+  fail closed with `MEMORY_MUTATION_BUDGET_AMBIGUOUS`.
+
+**Fixed — strict load and quota diagnostics**
+
+- Non-string tags and `supersedes` values (or non-array forms) now fail load
+  with `MEMORY_STORE_MALFORMED` instead of being silently dropped.
+- `memory_status` and `describe()` report `nonInjectableLive`: active/disputed
+  cards that are scope violations or subject-mismatched `personal-topic` cards
+  and still count toward `maxEntries`.
+
+**Tests**
+
+- Added `tests/redaction.test.ts` and expanded gate, home/cwd, runtime lock and
+  budget, store, and status regression coverage.
+
 ## 1.3.0
 
 Functional and trust-boundary improvements following the v1.2.3 storage

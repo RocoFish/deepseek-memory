@@ -150,6 +150,40 @@ test('credential-shaped text is refused on add, update, and restore', async () =
   } finally { box.cleanup() }
 })
 
+test('memory_status reports hidden live cards that still consume maxEntries quota', async () => {
+  const box = sandbox({ maxEntries: 2 })
+  try {
+    await box.runtime.commitMutation('user', undefined, (store) => {
+      store.add({ text: 'visible global fact', origin: 'user', now: 1 })
+      store.add({ text: 'hidden topic fact', origin: 'user', now: 2, scope: 'personal-topic', subject: 'other-topic' })
+    })
+    const violation: MemoryEntry = {
+      id: 'viol0001',
+      scope: 'personal-global',
+      subject: 'preference',
+      key: 'wrong-tier',
+      text: 'wrong tier live card',
+      status: 'active',
+      confidence: 'high',
+      source: 'assistant',
+      supersedes: [],
+      tags: [],
+      createdAt: 1,
+      updatedAt: 1,
+      origin: 'assistant',
+    }
+    await box.runtime.commitMutation('project', undefined, store => store.upsertRestored(violation))
+
+    const rows = box.runtime.describe()
+    assert.equal(rows.find(row => row.tier === 'user')?.nonInjectableLive, 1)
+    assert.equal(rows.find(row => row.tier === 'project')?.nonInjectableLive, 1)
+
+    const status = String(await tool(box.runtime, 'memory_status').execute({}, undefined))
+    assert.match(status, /live card\(s\) outside the current injection scope/)
+    assert.match(status, /still count toward maxEntries/)
+  } finally { box.cleanup() }
+})
+
 test('auto tier defaults to the user tier so personal facts do not land in the project repo', async () => {
   const box = sandbox()
   try {

@@ -30,6 +30,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path'
 import { resolveConfig, type MemoryConfig } from './config.ts'
 import { consolidateTurn, type TurnCapture } from './consolidate.ts'
 import { createMemoryUserMessage } from './message.ts'
+import { isAbsolutePathForPlatform } from './path-guard.ts'
 import { MEMORY_SECTION, MEMORY_SECTION_ORDER, renderMemory, type TierView } from './prompt.ts'
 import { detectScopeViolation, resolveEffective } from './scope.ts'
 import { maybeAutoSnapshot } from './snapshot.ts'
@@ -227,9 +228,9 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
   }
 
   /** Host-provided project directory; sessions supply their own header cwd per operation. */
-  const hostCwd = resolveCwd(safeGet)
+  const hostCwd = resolveCwd(safeGet, warn)
 
-  const homeResolution = resolveDshHome(safeGet)
+  const homeResolution = resolveDshHome(safeGet, warn)
   const runtime = new MemoryRuntime(config, homeResolution.home, () => hostCwd)
 
   // Slow-drift safety net: a daily snapshot when none exists today, a weekly
@@ -243,6 +244,7 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
   }
 
   const turns = new Map<string, TurnState>()
+  const warnedRelativeCwd = new Set<string>()
   let disposed = false
   const lifetime = new AbortController()
   /** Ids reserved for consolidation children, kept until the child run settles. */
@@ -392,7 +394,12 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
     // header check covers subagent sessions from other sources.
     if (consolidatorIds.has(sessionId) || isSubagentSession(session)) return
     const state = turnState(sessionId)
+    const rawSessionCwd = readRawSessionCwd(session)
     const sessionCwd = readSessionCwd(session)
+    if (rawSessionCwd !== undefined && sessionCwd === undefined && !warnedRelativeCwd.has(sessionId)) {
+      warnedRelativeCwd.add(sessionId)
+      warn(`session ${sessionId} header.cwd "${rawSessionCwd}" is not an absolute path on this platform; ignoring it for the project memory tier`)
+    }
     if (sessionCwd !== undefined && sessionCwd !== state.cwd) {
       state.cwd = sessionCwd
       log(`session ${sessionId} project memory tier tracks ${sessionCwd}`)
@@ -607,10 +614,8 @@ export type HomeSource =
  * candidate must be absolute under POSIX rules, which the Windows shapes
  * (`C:\Users\x`) never are, so a leaked Windows value is skipped there too.
  */
-function isWindowsHomeCandidate(candidate: string): boolean {
-  return process.platform === 'win32'
-    ? /^[A-Za-z]:[\\/]/.test(candidate)
-    : isAbsolute(candidate)
+function isAbsoluteOnCurrentPlatform(candidate: string): boolean {
+  return isAbsolutePathForPlatform(candidate)
 }
 
 /**
@@ -631,8 +636,8 @@ export function resolveHomeFromEnv(
   if (env === undefined) return { home: undefined, source: 'unset' }
 
   const fromEnv = env[DSH_HOME]
-  if (typeof fromEnv === 'string' && fromEnv.trim() !== '') {
-    return { home: fromEnv, source: 'DSH_HOME' }
+  if (typeof fromEnv === 'string' && fromEnv.trim() !== '' && isAbsoluteOnCurrentPlatform(fromEnv.trim())) {
+    return { home: fromEnv.trim(), source: 'DSH_HOME' }
   }
   // The app publishes where its profile lives: `<home>/profiles/<name>`, so the
   // harness home is two levels up, not one.
@@ -654,14 +659,14 @@ export function resolveHomeFromEnv(
   // Windows and produce `\\home\\x\\.dsh` next to the working directory.
   // A drive-letter root is the only Windows shape these variables may carry.
   const userProfile = env['USERPROFILE']
-  if (typeof userProfile === 'string' && userProfile.trim() !== '' && isWindowsHomeCandidate(userProfile)) {
-    return { home: join(userProfile, DSH_DIR_NAME), source: 'USERPROFILE/.dsh' }
+  if (typeof userProfile === 'string' && userProfile.trim() !== '' && isAbsoluteOnCurrentPlatform(userProfile.trim())) {
+    return { home: join(userProfile.trim(), DSH_DIR_NAME), source: 'USERPROFILE/.dsh' }
   }
   const drive = env['HOMEDRIVE']
   const path = env['HOMEPATH']
   if (typeof drive === 'string' && drive.trim() !== '' && typeof path === 'string' && path.trim() !== '') {
-    const windowsHome = `${drive}${path}`
-    if (isWindowsHomeCandidate(windowsHome)) return { home: join(windowsHome, DSH_DIR_NAME), source: 'HOMEDRIVE+HOMEPATH/.dsh' }
+    const windowsHome = `${drive.trim()}${path.trim()}`
+    if (isAbsoluteOnCurrentPlatform(windowsHome)) return { home: join(windowsHome, DSH_DIR_NAME), source: 'HOMEDRIVE+HOMEPATH/.dsh' }
   }
   return { home: undefined, source: 'unset' }
 }
@@ -681,8 +686,8 @@ export function resolveHome(
 ): { home: string | undefined; source: HomeSource } {
   const fromEnv = resolveHomeFromEnv(env)
   if (fromEnv.home !== undefined) return fromEnv
-  if (typeof serviceHome === 'string' && serviceHome.trim() !== '') {
-    return { home: serviceHome, source: 'dshHome service' }
+  if (typeof serviceHome === 'string' && serviceHome.trim() !== '' && isAbsoluteOnCurrentPlatform(serviceHome.trim())) {
+    return { home: serviceHome.trim(), source: 'dshHome service' }
   }
   return { home: undefined, source: 'unset' }
 }
@@ -708,9 +713,20 @@ export function resolveHome(
  */
 export function resolveDshHome(
   safeGet: <T>(key: string) => T | undefined,
+  warn?: (message: string) => void,
 ): { home: string | undefined; source: HomeSource } {
   const env = typeof process === 'undefined' ? undefined : process.env
-  return resolveHome(env, safeGet<string>('dshHome'))
+  const serviceHome = safeGet<string>('dshHome')
+  if (warn !== undefined) {
+    const fromEnv = env?.[DSH_HOME]
+    if (typeof fromEnv === 'string' && fromEnv.trim() !== '' && !isAbsoluteOnCurrentPlatform(fromEnv.trim())) {
+      warn(`DSH_HOME "${fromEnv.trim()}" is not an absolute path on this platform; ignoring it for the user memory tier`)
+    }
+    if (typeof serviceHome === 'string' && serviceHome.trim() !== '' && !isAbsoluteOnCurrentPlatform(serviceHome.trim())) {
+      warn(`dshHome service path "${serviceHome.trim()}" is not an absolute path on this platform; ignoring it for the user memory tier`)
+    }
+  }
+  return resolveHome(env, serviceHome)
 }
 
 /**
@@ -730,12 +746,17 @@ export function resolveDshHome(
  * another. Trusting it silently wrote project memory into
  * `…\.dsh\profiles\desktop\.dsh-memory\`.
  */
-function readSessionCwd(session: unknown): string | undefined {
+function readRawSessionCwd(session: unknown): string | undefined {
   if (session === null || typeof session !== 'object') return undefined
   const header = (session as { header?: unknown }).header
   if (header === null || typeof header !== 'object') return undefined
   const cwd = (header as { cwd?: unknown }).cwd
-  return typeof cwd === 'string' && cwd.trim() !== '' ? cwd : undefined
+  return typeof cwd === 'string' && cwd.trim() !== '' ? cwd.trim() : undefined
+}
+
+export function readSessionCwd(session: unknown): string | undefined {
+  const cwd = readRawSessionCwd(session)
+  return cwd !== undefined && isAbsoluteOnCurrentPlatform(cwd) ? cwd : undefined
 }
 
 /**
@@ -753,10 +774,18 @@ function readSessionCwd(session: unknown): string | undefined {
  * the entries are then invisible where they are wanted and misleading where they
  * are found.
  */
-function resolveCwd(safeGet: <T>(key: string) => T | undefined): string | undefined {
-  const fromService = safeGet<string>('cwd')
-  if (typeof fromService === 'string' && fromService.trim() !== '') return fromService
-  return undefined
+export function resolveCwd(
+  safeGet: (key: string) => unknown,
+  warn?: (message: string) => void,
+): string | undefined {
+  const fromService = safeGet('cwd')
+  if (typeof fromService !== 'string' || fromService.trim() === '') return undefined
+  const trimmed = fromService.trim()
+  if (!isAbsoluteOnCurrentPlatform(trimmed)) {
+    warn?.(`cwd service value "${trimmed}" is not an absolute path on this platform; ignoring it for the project memory tier`)
+    return undefined
+  }
+  return trimmed
 }
 
 /**
