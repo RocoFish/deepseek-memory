@@ -235,11 +235,6 @@ function snapshotBeforeArbitration(runtime: MemoryRuntime, action: string, proje
   return meta.id
 }
 
-/** Commit every tier that received a mutation, in stable order. */
-async function commitTiers(runtime: MemoryRuntime, tiers: Iterable<MemoryTier>, projectDir?: string | null): Promise<void> {
-  for (const tier of new Set(tiers)) await runtime.commit(tier, runtime.store(tier, projectDir), projectDir)
-}
-
 /**
  * What the plugin resolved at load time, surfaced by `memory_status`.
  *
@@ -319,20 +314,22 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         runtime.gateMutation(agentId)
         const origin = runtime.isConsolidatorCall(agentId) ? 'consolidator' : 'user'
         const tier = resolveTier(runtime, args.tier ?? 'auto', projectDir)
-        const store = runtime.store(tier, projectDir)
-        const result = store.add({
-          text: args.text,
-          tags: args.tags,
-          origin,
-          now: Date.now(),
-          ...(args.subject === undefined || args.subject.trim() === '' ? {} : { subject: args.subject.trim() }),
-          ...(args.key === undefined || args.key.trim() === '' ? {} : { key: args.key.trim() }),
+        const outcome = await runtime.commitMutation(tier, projectDir, (store) => {
+          const result = store.add({
+            text: args.text,
+            tags: args.tags,
+            origin,
+            now: Date.now(),
+            ...(args.subject === undefined || args.subject.trim() === '' ? {} : { subject: args.subject.trim() }),
+            ...(args.key === undefined || args.key.trim() === '' ? {} : { key: args.key.trim() }),
+          })
+          return { result, liveCount: store.liveCount }
         })
+        const { result, liveCount } = outcome.result
         if (!result.created) {
           return `Already remembered as ${result.entry.id} in ${tier} memory; nothing changed.`
         }
-        await runtime.commit(tier, store, projectDir)
-        return `Stored ${result.entry.id} in ${tier} memory (${store.liveCount} live entries used).`
+        return `Stored ${result.entry.id} in ${tier} memory (${liveCount} live entries used).`
       },
     }),
 
@@ -355,8 +352,7 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         runtime.gateMutation(agentId)
         const origin = runtime.isConsolidatorCall(agentId) ? 'consolidator' : 'user'
         const tier = resolveTier(runtime, args.tier ?? 'auto', projectDir)
-        const store = runtime.store(tier, projectDir)
-        const updated = store.update({
+        const updated = await runtime.commitMutation(tier, projectDir, store => store.update({
           id: args.id,
           text: args.text,
           tags: args.tags,
@@ -364,9 +360,8 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
           key: args.key,
           origin,
           now: Date.now(),
-        })
-        await runtime.commit(tier, store, projectDir)
-        return `Updated ${updated.id} in ${tier} memory: ${updated.text}`
+        }))
+        return `Updated ${updated.result.id} in ${tier} memory: ${updated.result.text}`
       },
     }),
 
@@ -383,10 +378,8 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         const projectDir = toolProjectDir(exec)
         runtime.gateMutation(agentId)
         const tier = resolveTier(runtime, args.tier ?? 'auto', projectDir)
-        const store = runtime.store(tier, projectDir)
-        const removed = store.remove(args.id, Date.now())
-        await runtime.commit(tier, store, projectDir)
-        return `Forgot ${removed.id} from ${tier} memory.`
+        const removed = await runtime.commitMutation(tier, projectDir, store => store.remove(args.id, Date.now()))
+        return `Forgot ${removed.result.id} from ${tier} memory.`
       },
     }),
 
@@ -549,19 +542,26 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
           const winner = findTiered(runtime, ids[0]!, projectDir)
           const competitors = competingCards(winner.entry, collectTiered(runtime, projectDir))
           snapshotId = snapshot()
-          const winnerStore = runtime.store(winner.tier, projectDir)
-          winnerStore.adjudicate({
-            id: winner.entry.id,
-            status: 'active',
-            confidence: 'user-confirmed',
-            supersedes: [...new Set([...winner.entry.supersedes, ...competitors.map(({ entry }) => entry.id)])],
-            origin: 'user',
-            now: Date.now(),
-          })
-          for (const { tier, entry } of competitors) {
-            runtime.store(tier, projectDir).adjudicate({ id: entry.id, status: 'superseded', origin: 'user', now: Date.now() })
+          const now = Date.now()
+          const tiers = [...new Set([winner.tier, ...competitors.map(({ tier }) => tier)])]
+          for (const tier of tiers) {
+            await runtime.commitMutation(tier, projectDir, (store) => {
+              if (tier === winner.tier) {
+                store.adjudicate({
+                  id: winner.entry.id,
+                  status: 'active',
+                  confidence: 'user-confirmed',
+                  supersedes: [...new Set([...winner.entry.supersedes, ...competitors.map(({ entry }) => entry.id)])],
+                  origin: 'user',
+                  now,
+                })
+              }
+              for (const competitor of competitors) {
+                if (competitor.tier !== tier) continue
+                store.adjudicate({ id: competitor.entry.id, status: 'superseded', origin: 'user', now })
+              }
+            })
           }
-          await commitTiers(runtime, [winner.tier, ...competitors.map(({ tier }) => tier)], projectDir)
           return `Adopted ${winner.entry.id} as the in-force value. Demoted to superseded: ${competitors.map(({ entry }) => entry.id).join(', ') || 'none'}. Pre-operation snapshot: ${snapshotId}.`
         }
 
@@ -598,33 +598,32 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
             )
           }
           snapshotId = snapshot()
-          // Taking the pre-op snapshot refreshes the runtime cache, so fetch
-          // the store after it: the object held before the snapshot is stale
-          // and commit() would refuse it with MEMORY_STORE_STALE.
-          const store = runtime.store(targetTier, projectDir)
-          const collisionAfterSnapshot = store.entries().find(entry => entry.id === entryId(mergedText) || sameFactText(entry.text, mergedText))
-          if (collisionAfterSnapshot !== undefined) {
-            throw new MemoryError(
-              `the merged text is already card ${collisionAfterSnapshot.id}, so merging would supersede a card with itself. Use adopt on ${collisionAfterSnapshot.id} instead, or merge into different wording.`,
-              'MEMORY_MERGE_SELF_REFERENCE',
-            )
-          }
-          const { entry: merged } = store.add({
-            text: args.text,
-            tags: [...new Set(sources.flatMap(({ entry }) => entry.tags))],
-            origin: 'user',
-            now: Date.now(),
-            subject: first.subject,
-            key: first.key,
-            confidence: 'user-confirmed',
-            source: 'user',
+          const now = Date.now()
+          const merged = await runtime.commitMutation(targetTier, projectDir, (store) => {
+            const collisionAfterSnapshot = store.entries().find(entry => entry.id === entryId(mergedText) || sameFactText(entry.text, mergedText))
+            if (collisionAfterSnapshot !== undefined) {
+              throw new MemoryError(
+                `the merged text is already card ${collisionAfterSnapshot.id}, so merging would supersede a card with itself. Use adopt on ${collisionAfterSnapshot.id} instead, or merge into different wording.`,
+                'MEMORY_MERGE_SELF_REFERENCE',
+              )
+            }
+            const { entry: mergedEntry } = store.add({
+              text: mergedText,
+              tags: [...new Set(sources.flatMap(({ entry }) => entry.tags))],
+              origin: 'user',
+              now,
+              subject: first.subject,
+              key: first.key,
+              confidence: 'user-confirmed',
+              source: 'user',
+            })
+            store.adjudicate({ id: mergedEntry.id, supersedes: sources.map(({ entry }) => entry.id), origin: 'user', now })
+            for (const { entry } of sources) {
+              store.adjudicate({ id: entry.id, status: 'superseded', origin: 'user', now })
+            }
+            return mergedEntry
           })
-          store.adjudicate({ id: merged.id, supersedes: sources.map(({ entry }) => entry.id), origin: 'user', now: Date.now() })
-          for (const { entry } of sources) {
-            store.adjudicate({ id: entry.id, status: 'superseded', origin: 'user', now: Date.now() })
-          }
-          await runtime.commit(targetTier, store, projectDir)
-          return `Merged ${sources.length} cards into ${merged.id}. Superseded: ${sources.map(({ entry }) => entry.id).join(', ')}. Pre-operation snapshot: ${snapshotId}.`
+          return `Merged ${sources.length} cards into ${merged.result.id}. Superseded: ${sources.map(({ entry }) => entry.id).join(', ')}. Pre-operation snapshot: ${snapshotId}.`
         }
 
         if (args.action === 'mark-wrong') {
@@ -632,14 +631,17 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
           // the pre-op snapshot is taken or any card is touched.
           const resolved = ids.map(id => findTiered(runtime, id, projectDir))
           snapshotId = snapshot()
-          const archived: string[] = []
-          const tiers: MemoryTier[] = []
-          for (const { tier, entry } of resolved) {
-            runtime.store(tier, projectDir).adjudicate({ id: entry.id, status: 'archived', origin: 'user', now: Date.now() })
-            archived.push(entry.id)
-            tiers.push(tier)
+          const now = Date.now()
+          const archived = resolved.map(({ entry }) => entry.id)
+          const tiers = [...new Set(resolved.map(({ tier }) => tier))]
+          for (const tier of tiers) {
+            await runtime.commitMutation(tier, projectDir, (store) => {
+              for (const item of resolved) {
+                if (item.tier !== tier) continue
+                store.adjudicate({ id: item.entry.id, status: 'archived', origin: 'user', now })
+              }
+            })
           }
-          await commitTiers(runtime, tiers, projectDir)
           return `Archived ${archived.join(', ')} (kept on disk for replay; deleting a card is a separate, explicitly confirmed step). Pre-operation snapshot: ${snapshotId}.`
         }
 
@@ -671,50 +673,53 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         }
         snapshotId = snapshot()
         if (tier === targetTier) {
-          const store = runtime.store(tier, projectDir)
-          store.adjudicate({
+          await runtime.commitMutation(tier, projectDir, store => store.adjudicate({
             id: entry.id,
             scope: target,
             status: 'active',
             confidence: 'user-confirmed',
             origin: 'user',
             now: Date.now(),
-          })
-          await runtime.commit(tier, store, projectDir)
+          }))
         } else {
           const sourceStore = runtime.store(tier, projectDir)
           const sourceEntry = sourceStore.entries().find(candidate => candidate.id === entry.id)
           if (sourceEntry === undefined || sourceEntry.scope !== 'imported') {
             throw new MemoryError(`card ${entry.id} is no longer an imported card in the ${tier} tier; re-read memory_conflicts and retry.`, 'MEMORY_NOT_IMPORTED')
           }
-          const targetStore = runtime.store(targetTier, projectDir)
-          if (targetStore.entries().some(candidate => candidate.id === sourceEntry.id)) {
-            throw new MemoryError(
-              `the ${targetTier} tier already holds card ${sourceEntry.id}; remove or arbitrate that duplicate before moving ${sourceEntry.id} across tiers.`,
-              'MEMORY_ENTRY_DUPLICATE',
-            )
-          }
-          const moved = {
-            ...sourceEntry,
-            scope: target,
-            status: 'active' as const,
-            confidence: 'user-confirmed' as const,
-            updatedAt: Date.now(),
-          }
-          targetStore.upsertRestored(moved)
           // Commit the destination first. If removing the source then fails,
           // compensate by removing the destination copy: the card stays in its
           // original imported tier instead of disappearing or being duplicated.
-          await runtime.commit(targetTier, targetStore, projectDir)
+          await runtime.commitMutation(targetTier, projectDir, (targetStore) => {
+            if (targetStore.entries().some(candidate => candidate.id === sourceEntry.id)) {
+              throw new MemoryError(
+                `the ${targetTier} tier already holds card ${sourceEntry.id}; remove or arbitrate that duplicate before moving ${sourceEntry.id} across tiers.`,
+                'MEMORY_ENTRY_DUPLICATE',
+              )
+            }
+            targetStore.upsertRestored({
+              ...sourceEntry,
+              scope: target,
+              status: 'active',
+              confidence: 'user-confirmed',
+              updatedAt: Date.now(),
+            })
+          })
           try {
-            sourceStore.remove(sourceEntry.id, Date.now())
-            await runtime.commit(tier, sourceStore, projectDir)
+            await runtime.commitMutation(tier, projectDir, (store) => {
+              const current = store.entries().find(candidate => candidate.id === sourceEntry.id)
+              if (current === undefined || current.scope !== 'imported') {
+                throw new MemoryError(
+                  `card ${sourceEntry.id} is no longer an imported card in the ${tier} tier; the cross-tier move was rolled back.`,
+                  'MEMORY_NOT_IMPORTED',
+                )
+              }
+              store.remove(sourceEntry.id, Date.now())
+            })
           } catch (error) {
             let compensated = false
             try {
-              const rollbackStore = runtime.store(targetTier, projectDir)
-              rollbackStore.remove(sourceEntry.id, Date.now())
-              await runtime.commit(targetTier, rollbackStore, projectDir)
+              await runtime.commitMutation(targetTier, projectDir, store => store.remove(sourceEntry.id, Date.now()))
               compensated = true
             } catch { /* report the duplicate below */ }
             const detail = error instanceof Error ? error.message : String(error)

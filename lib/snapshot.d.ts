@@ -1,4 +1,4 @@
-import type { MemoryRuntime } from './runtime.ts';
+import { type MemoryRuntime } from './runtime.ts';
 import type { MemoryTier, StoreFile } from './store.ts';
 /** Directory (inside the auxiliary tier) holding snapshots. */
 export declare const SNAPSHOT_DIR = "snapshots";
@@ -38,7 +38,13 @@ export interface SnapshotMeta {
  * outside this directory, so a snapshot can never recursively contain itself.
  */
 export declare function snapshotBaseDir(runtime: MemoryRuntime, projectDir?: string | null): string;
-/** Every enabled tier's on-disk store file, keyed by tier. */
+/**
+ * Every enabled tier's on-disk store file, keyed by tier.
+ *
+ * This reads the validated files directly instead of refreshing the runtime
+ * cache: a snapshot can run while a mutation is queued, and clearing the cache
+ * there would make that queued mutation see a state it did not load.
+ */
 export declare function readCurrentStores(runtime: MemoryRuntime, projectDir?: string | null): Partial<Record<MemoryTier, StoreFile>>;
 /**
  * Create one snapshot of the whole library as it exists on disk right now.

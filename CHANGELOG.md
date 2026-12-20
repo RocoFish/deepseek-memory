@@ -2,6 +2,67 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 1.2.3
+
+Security and reliability hardening, round one. This release focuses on the four
+failure modes that directly threaten stored memory data.
+
+**Fixed — filesystem safety**
+
+- Tier directories, `memory.json`, lock files, `history/`, and snapshot paths
+  are re-validated with `lstat`/`realpath` on every operation instead of
+  trusting a location cached at load time. Symlinks, dangling links, and
+  non-regular files are refused with `MEMORY_STORE_ESCAPE`, including when a
+  directory or file is swapped after the first read.
+- Tier directories are created through a validated create-and-recheck flow;
+  commits re-check the directory, store file, and lock path under the tier
+  lock before reading or writing.
+- Snapshot reads no longer clear the runtime cache while another mutation may
+  be in flight. Snapshot creation, listing, loading, pruning, and temp-file
+  cleanup re-check the snapshots directory and only delete validated regular
+  files.
+
+**Fixed — concurrent commits**
+
+- Added `MemoryRuntime.commitMutation(tier, projectDir, mutation)`, the single
+  production write path. Each mutation runs inside an in-process per-tier
+  queue and the cross-process lock, against a fresh store loaded from disk,
+  and is installed in the cache only after the atomic rename succeeds.
+- Tool writes, consolidation action batches, restore batches, and arbitration
+  mutations now go through `commitMutation`. A failed mutation leaves the
+  cache and disk untouched; a tier batch that fails part-way writes nothing.
+- Persisted state records the exact written revision and file fingerprint
+  rather than reading a potentially newer in-memory revision. No-op mutations
+  skip writing and history/snapshot churn.
+
+**Fixed — over-capacity recovery**
+
+- A store already over `maxEntries` can now commit updates and deletions.
+  Commit validation permits live counts above the configured cap only up to
+  the count loaded from the over-limit file; additions, reactivations, and
+  restores cannot grow the overflow. Once the store is back under the cap,
+  normal limits apply again.
+
+**Fixed — manual edit conflicts**
+
+- Stores remember the SHA-256 fingerprint of the exact bytes loaded from disk
+  (with an explicit missing-file marker). Commits compare both revision and
+  fingerprint under the lock, reading the file only once for validation,
+  history backup, and the final pre-rename check.
+- A manual edit that leaves `revision` unchanged, a manual file deletion, or
+  an externally created file now returns `MEMORY_STORE_CONFLICT`, preserves the
+  file byte-for-byte, and forces the next read to reload the on-disk truth.
+  Unparseable files are reported rather than silently overwritten.
+
+**Tests**
+
+- Added `tests/security-round1.test.ts` for cached-directory symlink swaps,
+  dangling links, file and lock symlinks, concurrent `commitMutation` writes,
+  over-capacity delete/update recovery, same-revision manual edit conflicts,
+  manual deletion/external creation conflicts, and user-tier path escapes.
+- Updated existing write tests to use `commitMutation` instead of direct
+  cached-store mutation followed by `commit`.
+
 ## 1.2.2
 
 Small follow-up fixes to version 1.2.1's export verification and prompt accounting.

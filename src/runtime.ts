@@ -13,11 +13,18 @@
  *
  * @module deepseek-memory/runtime
  */
-import { randomUUID } from 'node:crypto'
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join, sep } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { MemoryConfig } from './config.ts'
-import { MemoryError, MemoryStore, type MemoryEntry, type MemoryTier } from './store.ts'
+import {
+  assertSafeDirectory,
+  assertSafeFile,
+  ensureSafeDirectory,
+  removeSafeFile,
+  resolveExistingPath,
+} from './path-guard.ts'
+import { MemoryError, MemoryStore, MISSING_FILE_FINGERPRINT, type MemoryEntry, type MemoryTier } from './store.ts'
 
 /** Directory (under `$DSH_HOME`) holding the user tier. */
 export const USER_MEMORY_DIR = 'memory'
@@ -59,23 +66,10 @@ const LOCK_RETRY_MS = 25
  */
 const LOCK_STALE_MS = 30_000
 
-/**
- * Resolve every symlink in `path` that can be resolved right now.
- *
- * `realpathSync` fails when the path (or a component of it) does not exist
- * yet, but the tier directories are only created on the first commit. Walking
- * up to the nearest existing ancestor and re-appending the missing tail gives
- * the same answer for the components that already exist, which is what a
- * symlink check needs: a not-yet-created directory cannot be a symlink.
- */
-function resolveExistingPath(path: string): string {
-  try {
-    return realpathSync(path)
-  } catch {
-    const parent = dirname(path)
-    if (parent === path) return path
-    return join(resolveExistingPath(parent), basename(path))
-  }
+/** SHA-256 of one file's exact bytes, or the missing-file sentinel. */
+function fingerprintBytes(bytes: Buffer | undefined): string {
+  if (bytes === undefined) return MISSING_FILE_FINGERPRINT
+  return createHash('sha256').update(bytes).digest('hex')
 }
 
 /** Sleep without blocking the event loop, for async lock backoff. */
@@ -100,10 +94,16 @@ export interface TierLocation {
   readonly file: string
   /** Whether the tier directory already exists; creation is not implied by reading. */
   readonly existed: boolean
+  /** The only path this tier's real directory may resolve to. */
+  readonly expectedDir: string
+  /** Real path of the validated tier directory, or its expected path when absent. */
+  readonly resolvedDir: string
 }
 
 /** Outcome of one committed mutation, for logs and for the tool result. */
-export interface CommitResult {
+export interface CommitResult<T = undefined> {
+  /** Whatever the mutation callback returned. */
+  readonly result: T
   /** Revision number after the commit. */
   readonly revision: number
   /** Previous-revision backup path, when one was written. */
@@ -115,12 +115,14 @@ export interface CommitResult {
  *
  * Reads are cached per tier for the life of the plugin: the files are small, and
  * re-reading them on every prompt assembly would put filesystem work on the
- * request path. The cache is refreshed at the start of each consolidation and
- * whenever a tool mutates, so external edits become visible at those points.
+ * request path. Paths are never trusted from the cache: every read and write
+ * resolves and validates the directory and file again. The cache is refreshed
+ * at the start of each consolidation and whenever a tool mutates, so external
+ * edits become visible at those points.
  */
 export class MemoryRuntime {
   #stores = new Map<string, MemoryStore>()
-  #locations = new Map<string, TierLocation>()
+  #mutationQueues = new Map<string, Promise<void>>()
 
   readonly #config: MemoryConfig
   readonly #dshHome: string | undefined
@@ -184,67 +186,36 @@ export class MemoryRuntime {
   }
 
   /**
-   * Resolve (and memoize) one tier's location.
-   *
-   * Before the location is trusted, every symlink in the path is resolved and
-   * the result must land back inside the base the tier belongs to (the session
-   * project directory, or `$DSH_HOME`). A `.dsh-memory` that is a symlink
-   * pointing elsewhere would otherwise let reads and writes escape into a tree
-   * the plugin does not own. The check runs once per location and guards the
-   * persistent case; it cannot close the race window between validation and a
-   * later read (a link swapped in mid-flight), which is why `commit` re-checks
-   * under the tier lock before touching the file.
+   * Resolve and validate one tier's location. The result is not cached as
+   * trusted state: callers validate again before every filesystem operation,
+   * because a directory or file can be replaced with a symlink after the first
+   * check.
    */
   #location(tier: MemoryTier, projectDir?: string | null): TierLocation {
-    const key = this.#cacheKey(tier, projectDir)
-    const cached = this.#locations.get(key)
-    if (cached !== undefined) return cached
     const base = tier === 'project' ? this.#projectDirFor(projectDir) ?? '' : this.#dshHome ?? ''
     const leaf = tier === 'project' ? PROJECT_MEMORY_DIR : USER_MEMORY_DIR
     const dir = join(base, leaf)
-    const resolvedBase = resolveExistingPath(base)
-    const resolvedDir = resolveExistingPath(dir)
-    if (resolvedDir !== join(resolvedBase, leaf)) {
-      throw new MemoryError(
-        `the ${tier} memory directory at ${dir} resolves through a symlink to ${resolvedDir}, which is outside ${resolvedBase}. Refusing to read or write memory outside its own tier directory; remove the symlink or point it back inside.`,
-        'MEMORY_STORE_ESCAPE',
-      )
-    }
+    const expectedDir = join(resolveExistingPath(base), leaf)
+    const dirLabel = `the ${tier} memory directory`
+    const existed = assertSafeDirectory(dir, expectedDir, dirLabel)
+    const resolvedDir = existed ? realpathSync(dir) : expectedDir
     const file = join(dir, STORE_FILE)
-    if (existsSync(file) && !resolveExistingPath(file).startsWith(`${resolvedDir}${sep}`)) {
-      throw new MemoryError(
-        `the ${tier} memory store at ${file} resolves through a symlink to ${resolveExistingPath(file)}, which is outside ${resolvedDir}. Refusing to read or write memory outside its own tier directory; remove the symlink.`,
-        'MEMORY_STORE_ESCAPE',
-      )
-    }
-    const location: TierLocation = { tier, dir, file, existed: existsSync(dir) }
-    this.#locations.set(key, location)
-    return location
+    assertSafeFile(file, resolvedDir, `the ${tier} memory store`)
+    return { tier, dir, file, existed, expectedDir, resolvedDir }
   }
 
-  /**
-   * Resolve one tier's `history/` directory without allowing it to escape.
-   *
-   * The store location is checked when first resolved, but history is a child
-   * directory: a project that ships `.dsh-memory/history` as a symlink would
-   * otherwise turn backup and pruning into write/delete operations in an
-   * unrelated tree. Reject any pre-existing history path that is a symlink or
-   * does not resolve to exactly the child of the already-validated tier dir.
-   */
-  #historyDir(location: TierLocation): string {
-    const historyDir = join(location.dir, HISTORY_DIR)
-    if (existsSync(historyDir)) {
-      const link = lstatSync(historyDir)
-      const resolvedTierDir = resolveExistingPath(location.dir)
-      const resolvedHistoryDir = resolveExistingPath(historyDir)
-      if (link.isSymbolicLink() || !link.isDirectory() || resolvedHistoryDir !== join(resolvedTierDir, HISTORY_DIR)) {
-        throw new MemoryError(
-          `the ${location.tier} memory history directory at ${historyDir} is a symlink or resolves to ${resolvedHistoryDir}, which is outside ${resolvedTierDir}. Refusing to keep history backups outside the tier directory; remove the symlink or point it back inside.`,
-          'MEMORY_STORE_ESCAPE',
-        )
-      }
+  /** The validated `history/` location for a tier directory. */
+  #historyLocation(location: TierLocation): { dir: string; expectedDir: string; resolvedDir: string; existed: boolean } {
+    const dir = join(location.dir, HISTORY_DIR)
+    const expectedDir = join(location.resolvedDir, HISTORY_DIR)
+    const label = `the ${location.tier} memory history directory`
+    const existed = assertSafeDirectory(dir, expectedDir, label)
+    return {
+      dir,
+      expectedDir,
+      resolvedDir: existed ? realpathSync(dir) : expectedDir,
+      existed,
     }
-    return historyDir
   }
 
   /** The store for one tier, loaded from disk on first use. */
@@ -252,47 +223,74 @@ export class MemoryRuntime {
     return { maxEntries: this.#config.maxEntries, maxEntryChars: this.#config.maxEntryChars }
   }
 
-  store(tier: MemoryTier, projectDir?: string | null): MemoryStore {
-    const key = this.#cacheKey(tier, projectDir)
-    const cached = this.#stores.get(key)
-    if (cached !== undefined) return cached
-    const location = this.#location(tier, projectDir)
-    const store = new MemoryStore(tier, {
+  /** Read `memory.json` after re-validating it as a regular file in its tier. */
+  #readStoreBytes(location: TierLocation): Buffer | undefined {
+    const label = `the ${location.tier} memory store`
+    if (!assertSafeFile(location.file, location.resolvedDir, label)) return undefined
+    const size = statSync(location.file).size
+    if (size > MAX_STORE_FILE_BYTES) {
+      throw new MemoryError(
+        `memory store at ${location.file} is larger than ${MAX_STORE_FILE_BYTES} bytes, which a curated memory store should never reach. Inspect the file by hand; it may have been polluted.`,
+        'MEMORY_STORE_MALFORMED',
+      )
+    }
+    // Re-check after stat: the path may have been swapped while sizing it.
+    if (!assertSafeFile(location.file, location.resolvedDir, label)) {
+      throw new MemoryError(
+        `the ${location.tier} memory store at ${location.file} disappeared while being read. Retry after checking the directory.`,
+        'MEMORY_STORE_ESCAPE',
+      )
+    }
+    const bytes = readFileSync(location.file)
+    if (bytes.length > MAX_STORE_FILE_BYTES) {
+      throw new MemoryError(
+        `memory store at ${location.file} is larger than ${MAX_STORE_FILE_BYTES} bytes, which a curated memory store should never reach. Inspect the file by hand; it may have been polluted.`,
+        'MEMORY_STORE_MALFORMED',
+      )
+    }
+    return bytes
+  }
+
+  /** Parse and load one store from exact on-disk bytes. */
+  #loadStoreFromBytes(location: TierLocation, bytes: Buffer | undefined): MemoryStore {
+    const store = new MemoryStore(location.tier, {
       maxEntries: this.#config.maxEntries,
       maxEntryChars: this.#config.maxEntryChars,
     })
-    if (existsSync(location.file)) {
-      try {
-        if (statSync(location.file).size > MAX_STORE_FILE_BYTES) {
-          throw new MemoryError(
-            `memory store at ${location.file} is larger than ${MAX_STORE_FILE_BYTES} bytes, which a curated memory store should never reach. Inspect the file by hand; it may have been polluted.`,
-            'MEMORY_STORE_MALFORMED',
-          )
-        }
-        const parsed = JSON.parse(readFileSync(location.file, 'utf8'))
-        try {
-          store.load(parsed, location.file)
-        } catch (error) {
-          if (error instanceof MemoryError && error.code === 'MEMORY_STORE_OVER_CAPACITY') {
-            // A valid file can exceed the live cap after maxEntries is lowered.
-            // Load it in recovery mode: reads and deletions work, while commit's
-            // strict self-check refuses to persist an over-limit state.
-            store.load(parsed, location.file, { allowLiveOverflow: true })
-          } else {
-            throw error
-          }
-        }
-      } catch (error) {
-        // A malformed store must not take the plugin down with it: the user can
-        // still see the file and fix it, and everything else keeps working.
-        throw error instanceof MemoryError
-          ? new MemoryError(`${error.message}`, error.code)
-          : new MemoryError(
-            `memory store at ${location.file} could not be parsed: ${error instanceof Error ? error.message : String(error)}`,
-            'MEMORY_STORE_UNREADABLE',
-          )
+    if (bytes === undefined) return store
+    const fingerprint = fingerprintBytes(bytes)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(bytes.toString('utf8'))
+    } catch (error) {
+      throw new MemoryError(
+        `memory store at ${location.file} could not be parsed: ${error instanceof Error ? error.message : String(error)}`,
+        'MEMORY_STORE_UNREADABLE',
+      )
+    }
+    try {
+      store.load(parsed, location.file, { fingerprint })
+    } catch (error) {
+      if (error instanceof MemoryError && error.code === 'MEMORY_STORE_OVER_CAPACITY') {
+        // A valid file can exceed the live cap after maxEntries is lowered.
+        // Load it in recovery mode: reads, updates, and deletions work, while
+        // commit validation bounds any write to the loaded live count.
+        store.load(parsed, location.file, { allowLiveOverflow: true, fingerprint })
+      } else {
+        throw error
       }
     }
+    return store
+  }
+
+  store(tier: MemoryTier, projectDir?: string | null): MemoryStore {
+    const key = this.#cacheKey(tier, projectDir)
+    // Validate the current path even on a cache hit, so a directory swapped for
+    // a symlink is refused rather than used for a later read or write.
+    const location = this.#location(tier, projectDir)
+    const cached = this.#stores.get(key)
+    if (cached !== undefined) return cached
+    const store = this.#loadStoreFromBytes(location, this.#readStoreBytes(location))
     this.#stores.set(key, store)
     return store
   }
@@ -310,14 +308,11 @@ export class MemoryRuntime {
   refresh(projectDir?: string | null): void {
     if (projectDir === undefined) {
       this.#stores.clear()
-      this.#locations.clear()
       return
     }
     const projectKey = this.#cacheKey('project', projectDir)
     this.#stores.delete('user')
     this.#stores.delete(projectKey)
-    this.#locations.delete('user')
-    this.#locations.delete(projectKey)
   }
 
   /**
@@ -397,155 +392,202 @@ export class MemoryRuntime {
     consume(remaining - 1)
   }
 
-  /**
-   * Atomically commit one tier's current state, keeping the previous revision.
-   *
-   * Two refusal guards, both cheaper than the failures they prevent:
-   *
-   * - `expected` — the exact store object the caller mutated. If the runtime's
-   *   cache was dropped (a `refresh()`) between the caller's mutation and this
-   *   commit, the mutations were made to a store the runtime no longer owns, and
-   *   persisting here would silently resurrect stale state. Refuse instead.
-   * - disk revision — if the file on disk was committed by another process since
-   *   this store was loaded, persisting would overwrite entries this process
-   *   never saw (a lost update). Refuse instead.
-   *
-   * Both refusals drop the tier's cached copy so the next read sees the
-   * on-disk truth, and throw a {@link MemoryError} whose message the model (or a
-   * retry loop) can act on.
-   * @param tier - which store to persist.
-   * @param expected - the store object the caller mutated, when the caller holds one.
-   */
-  async commit(tier: MemoryTier, expected?: MemoryStore, projectDir?: string | null): Promise<CommitResult | undefined> {
-    const store = this.store(tier, projectDir)
-    const location = this.#location(tier, projectDir)
+  /** Serialize all mutations for one tier/project inside this runtime. */
+  async #withMutationQueue<T>(key: string, action: () => Promise<T>): Promise<T> {
+    const previous = this.#mutationQueues.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolve) => { release = resolve })
+    const tail = previous.then(() => current)
+    this.#mutationQueues.set(key, tail)
+    await previous
+    try {
+      return await action()
+    } finally {
+      release()
+      if (this.#mutationQueues.get(key) === tail) this.#mutationQueues.delete(key)
+    }
+  }
 
-    if (expected !== undefined && expected !== store) {
-      this.discard(tier, projectDir)
+  /**
+   * Atomically apply and persist one tier's mutation.
+   *
+   * The entire check-mutate-validate-write sequence runs inside the in-process
+   * queue and the cross-process tier lock. The mutation receives a fresh store
+   * loaded from validated on-disk bytes; it is installed in the cache only
+   * after the new file has been written. If the on-disk file changed since the
+   * cached state was loaded — including a manual edit that left `revision`
+   * untouched — the write is refused with `MEMORY_STORE_CONFLICT` and the file
+   * on disk is preserved byte-for-byte.
+   */
+  async commitMutation<T>(
+    tier: MemoryTier,
+    projectDir: string | null | undefined,
+    mutate: (store: MemoryStore) => T,
+  ): Promise<CommitResult<T>> {
+    const key = this.#cacheKey(tier, projectDir)
+    return this.#withMutationQueue(key, async () => {
+      const provisional = this.#location(tier, projectDir)
+      ensureSafeDirectory(provisional.dir, provisional.expectedDir, `the ${tier} memory directory`)
+      return this.#withLock(provisional, () => this.#commitLocked(tier, key, projectDir, mutate))
+    })
+  }
+
+  /** The critical section of {@link commitMutation}, holding both locks. */
+  #commitLocked<T>(
+    tier: MemoryTier,
+    key: string,
+    projectDir: string | null | undefined,
+    mutate: (store: MemoryStore) => T,
+  ): CommitResult<T> {
+    // Re-validate under the lock. A directory or file swapped between ensure
+    // and lock acquisition is rejected before any store bytes are touched.
+    const location = this.#location(tier, projectDir)
+    if (!location.existed) {
       throw new MemoryError(
-        `the ${tier} memory store was refreshed mid-write, so the pending change was made against a state this session no longer holds. The write was refused rather than risk overwriting newer state; re-read the store and retry.`,
-        'MEMORY_STORE_STALE',
+        `the ${tier} memory directory at ${location.dir} is missing after initialization; refusing to write.`,
+        'MEMORY_STORE_ESCAPE',
       )
     }
 
-    mkdirSync(location.dir, { recursive: true, mode: 0o700 })
-
-    // The whole check-and-write sequence runs under the per-tier lock, so two
-    // processes cannot pass the revision check against the same base revision
-    // and then both write (a lost update either way).
-    return await this.#withLock(location, () => {
-      // The symlink check at location-resolve time cannot catch a link swapped
-      // in afterwards; re-check under the lock, where the read below (and the
-      // history backup's read of the same path) cannot race a concurrent
-      // symlink replacement. `renameSync` itself never follows a link, so the
-      // final write needs no such guard.
-      if (existsSync(location.file) && lstatSync(location.file).isSymbolicLink()) {
-        throw new MemoryError(
-          `the ${tier} memory store at ${location.file} is a symbolic link; refusing to follow it. Remove the link and retry.`,
-          'MEMORY_STORE_ESCAPE',
-        )
-      }
-      if (existsSync(location.file)) {
-        let diskRevision: number | undefined
-        try {
-          const parsed = JSON.parse(readFileSync(location.file, 'utf8')) as { revision?: unknown }
-          if (typeof parsed?.revision === 'number') diskRevision = parsed.revision
-        } catch {
-          // An unparseable file is left to the write path below: atomic rename
-          // replaces it whole, which is the same recovery `memory_status` reports.
-          diskRevision = undefined
-        }
-        if (diskRevision === undefined && store.diskRevision !== 0) {
-          // Deliberate overwrite of a file this session never parsed — but if the
-          // session loaded a healthy store earlier, the disk file was replaced
-          // from the outside and whatever it held is about to be lost silently.
-          // The overwrite stays (it is the recovery path for a corrupted store);
-          // the warning makes the loss diagnosable.
-          console.warn(
-            `[memory] the ${tier} memory store on disk has no readable revision, but this session loaded revision ${store.diskRevision}. `
-            + 'The file was replaced outside the plugin and will be overwritten; entries it held are lost. '
-            + 'A history backup of the replaced file is kept when history is enabled.',
-          )
-        }
-        if (diskRevision !== undefined && diskRevision !== store.diskRevision) {
-          // Another process committed this tier after we loaded it. Their entries
-          // are real; dropping them silently is the failure a memory store must
-          // not have. Drop the stale cache so the next read sees the truth.
-          this.discard(tier, projectDir)
-          throw new MemoryError(
-            `the ${tier} memory store was changed by another process since this session loaded it (disk revision ${diskRevision}, loaded revision ${store.diskRevision}). The write was refused instead of overwriting the other writer's entries; re-read the store, merge, and retry.`,
-            'MEMORY_STORE_CONFLICT',
-          )
-        }
-      }
-
-      // Self-check before anything is written: no write path may produce a file
-      // the strict loader would refuse. This catches over-limit live counts,
-      // entry/tag bounds, and serialized-size overflow before they brick a tier.
-      const filePayload = store.toFile(this.#now())
-      const payload = `${JSON.stringify(filePayload, undefined, 2)}\n`
-      const byteLength = Buffer.byteLength(payload, 'utf8')
-      if (byteLength > MAX_STORE_FILE_BYTES) {
-        this.discard(tier, projectDir)
-        throw new MemoryError(
-          `writing the ${tier} memory store would produce ${byteLength} bytes, above the ${MAX_STORE_FILE_BYTES}-byte ceiling. Remove or archive entries before writing.`,
-          'MEMORY_STORE_MALFORMED',
-        )
-      }
-      const validation = new MemoryStore(tier, {
-        maxEntries: this.#config.maxEntries,
-        maxEntryChars: this.#config.maxEntryChars,
-      })
+    const currentBytes = this.#readStoreBytes(location)
+    const currentFingerprint = fingerprintBytes(currentBytes)
+    let currentRevision = 0
+    if (currentBytes !== undefined) {
       try {
-        validation.load(JSON.parse(payload), location.file)
-      } catch (error) {
-        this.discard(tier, projectDir)
-        throw error
+        const parsed = JSON.parse(currentBytes.toString('utf8')) as { revision?: unknown }
+        if (typeof parsed?.revision === 'number' && Number.isFinite(parsed.revision)) currentRevision = parsed.revision
+      } catch {
+        // A malformed on-disk file is handled below as a conflict when a valid
+        // cached store exists; otherwise loading it raises MEMORY_STORE_UNREADABLE.
       }
+    }
 
-      let historyPath: string | undefined
-      if (this.#config.keepHistory && existsSync(location.file)) {
-        try {
-          const historyDir = this.#historyDir(location)
-          mkdirSync(historyDir, { recursive: true, mode: 0o700 })
-          const resolvedTierDir = resolveExistingPath(location.dir)
-          const resolvedHistoryDir = resolveExistingPath(historyDir)
-          if (lstatSync(historyDir).isSymbolicLink() || resolvedHistoryDir !== join(resolvedTierDir, HISTORY_DIR)) {
-            throw new MemoryError(
-              `the ${tier} memory history directory at ${historyDir} resolves through a symlink to ${resolvedHistoryDir}, which is outside ${resolvedTierDir}. Refusing to keep history backups outside the tier directory; remove the symlink.`,
-              'MEMORY_STORE_ESCAPE',
-            )
-          }
-          // The random suffix keeps two backups made in the same millisecond
-          // from colliding on the timestamp name and silently overwriting each
-          // other. It comes after the timestamp, so lexical order stays
-          // chronological for the pruner. `wx` refuses to follow a pre-created
-          // symlink at the exact backup path.
-          historyPath = join(historyDir, `${new Date(this.#now()).toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}.json`)
-          writeFileSync(historyPath, readFileSync(location.file), { flag: 'wx', mode: 0o600 })
-          this.#pruneHistory(historyDir)
-        } catch (error) {
-          // History is a convenience; losing it must never fail the write itself.
-          // The failure is logged so a recurring backup problem is diagnosable.
-          console.warn(`[memory] could not keep a history backup for the ${tier} tier: ${error instanceof Error ? error.message : String(error)}`)
-          historyPath = undefined
-        }
-      }
+    const cached = this.#stores.get(key)
+    if (cached !== undefined
+      && (cached.diskFingerprint !== currentFingerprint || cached.diskRevision !== currentRevision)) {
+      this.discard(tier, projectDir)
+      const change = cached.diskFingerprint === currentFingerprint
+        ? `revision ${currentRevision} instead of ${cached.diskRevision}`
+        : cached.diskFingerprint === MISSING_FILE_FINGERPRINT
+          ? 'the file appeared on disk'
+          : currentFingerprint === MISSING_FILE_FINGERPRINT
+            ? 'the file was removed from disk'
+            : 'the file contents changed without a matching revision'
+      throw new MemoryError(
+        `the ${tier} memory store at ${location.file} changed outside this session since it was loaded (${change}). The write was refused instead of overwriting the manual or external edit; re-read the store and retry.`,
+        'MEMORY_STORE_CONFLICT',
+      )
+    }
 
-      // Temp file with a unique name, then rename: an interrupted write leaves
-      // the old file intact, concurrent commits in one process cannot collide on
-      // the temp name, and a failed write cleans up after itself.
-      const temp = `${location.file}.tmp-${process.pid}-${randomUUID()}`
-      try {
-        writeFileSync(temp, payload, { encoding: 'utf8', mode: 0o600 })
-        renameSync(temp, location.file)
-      } catch (error) {
-        try { rmSync(temp, { force: true }) } catch { /* nothing left to clean */ }
-        throw error
-      }
-      store.markPersisted()
-      return historyPath === undefined ? { revision: store.revision } : { revision: store.revision, historyPath }
+    // Build a fresh working store from the exact bytes read under the lock.
+    // Cache is not modified until the write lands, so a rejected mutation or a
+    // failed validation leaves the cached state intact and matches disk.
+    const working = this.#loadStoreFromBytes(location, currentBytes)
+    const initialRevision = working.revision
+    const result = mutate(working)
+    if (working.revision === initialRevision) {
+      // The callback made no effective change (for example, adding an entry
+      // that is already remembered). Skip the write, history backup, and cache
+      // replacement so a no-op cannot consume snapshot/history slots.
+      return { result, revision: working.diskRevision }
+    }
+
+    const filePayload = working.toFile(this.#now())
+    const payload = `${JSON.stringify(filePayload, undefined, 2)}\n`
+    const newFingerprint = fingerprintBytes(Buffer.from(payload, 'utf8'))
+    const byteLength = Buffer.byteLength(payload, 'utf8')
+    if (byteLength > MAX_STORE_FILE_BYTES) {
+      this.discard(tier, projectDir)
+      throw new MemoryError(
+        `writing the ${tier} memory store would produce ${byteLength} bytes, above the ${MAX_STORE_FILE_BYTES}-byte ceiling. Remove or archive entries before writing.`,
+        'MEMORY_STORE_MALFORMED',
+      )
+    }
+
+    const validation = new MemoryStore(tier, {
+      maxEntries: this.#config.maxEntries,
+      maxEntryChars: this.#config.maxEntryChars,
     })
+    try {
+      // Structural and field validation always runs. Overflow is checked
+      // against the recovery ceiling below, so a deletion from an over-limit
+      // file can commit while a write that grows the overflow cannot.
+      validation.load(JSON.parse(payload), location.file, {
+        allowLiveOverflow: true,
+        fingerprint: newFingerprint,
+      })
+    } catch (error) {
+      this.discard(tier, projectDir)
+      throw error
+    }
+    const ceiling = working.liveCommitCeiling
+    if (validation.liveCount > ceiling) {
+      this.discard(tier, projectDir)
+      const limitDescription = ceiling === this.#config.maxEntries
+        ? `the configured maximum of ${this.#config.maxEntries}`
+        : `the recovery ceiling of ${ceiling} live entries loaded from disk`
+      throw new MemoryError(
+        `writing the ${tier} memory store would leave ${validation.liveCount} live entries, above ${limitDescription}. Delete entries to recover before adding or reactivating any card.`,
+        'MEMORY_STORE_OVER_CAPACITY',
+      )
+    }
+
+    let historyPath: string | undefined
+    if (this.#config.keepHistory && currentBytes !== undefined) {
+      try {
+        const history = this.#historyLocation(location)
+        ensureSafeDirectory(history.dir, history.expectedDir, `the ${tier} memory history directory`)
+        const lockedHistory = this.#historyLocation(location)
+        if (!lockedHistory.existed || lockedHistory.resolvedDir !== history.expectedDir) {
+          throw new MemoryError(
+            `the ${tier} memory history directory at ${lockedHistory.dir} could not be verified under the lock.`,
+            'MEMORY_STORE_ESCAPE',
+          )
+        }
+        // The random suffix keeps two backups made in the same millisecond
+        // from colliding; `wx` refuses to follow a pre-created symlink.
+        historyPath = join(lockedHistory.dir, `${new Date(this.#now()).toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}.json`)
+        writeFileSync(historyPath, currentBytes, { flag: 'wx', mode: 0o600 })
+        this.#pruneHistory(lockedHistory.dir, lockedHistory.resolvedDir)
+      } catch (error) {
+        // History is a convenience; losing it must never fail the write itself.
+        // The failure is logged so a recurring backup problem is diagnosable.
+        console.warn(`[memory] could not keep a history backup for the ${tier} tier: ${error instanceof Error ? error.message : String(error)}`)
+        historyPath = undefined
+      }
+    }
+
+    // Temp file with a unique name, then rename: an interrupted write leaves
+    // the old file intact and a pre-created symlink at the temp path is
+    // refused by `wx` instead of followed.
+    const temp = `${location.file}.tmp-${process.pid}-${randomUUID()}`
+    try {
+      writeFileSync(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      // Detect a manual edit or symlink swap that landed while this commit was
+      // preparing its backup and temp file, before the rename can replace it.
+      const finalLocation = this.#location(tier, projectDir)
+      const finalBytes = this.#readStoreBytes(finalLocation)
+      if (fingerprintBytes(finalBytes) !== currentFingerprint) {
+        rmSync(temp, { force: true })
+        this.discard(tier, projectDir)
+        throw new MemoryError(
+          `the ${tier} memory store at ${location.file} changed while the write was in progress. The write was refused instead of overwriting the external edit; re-read the store and retry.`,
+          'MEMORY_STORE_CONFLICT',
+        )
+      }
+      renameSync(temp, location.file)
+    } catch (error) {
+      try { rmSync(temp, { force: true }) } catch { /* nothing left to clean */ }
+      if (error instanceof MemoryError && error.code === 'MEMORY_STORE_CONFLICT') throw error
+      this.discard(tier, projectDir)
+      throw error
+    }
+
+    working.markPersisted(filePayload.revision, newFingerprint)
+    this.#stores.set(key, working)
+    return historyPath === undefined
+      ? { result, revision: filePayload.revision }
+      : { result, revision: filePayload.revision, historyPath }
   }
 
   /**
@@ -553,11 +595,10 @@ export class MemoryRuntime {
    *
    * The lock is an exclusive-create file: every process taking this path agrees
    * to create it first and remove it when done, which turns check-then-write
-   * into an atomic step across processes. A lock whose mtime is older than
-   * {@link LOCK_STALE_MS} is reclaimed, so a crashed writer cannot lock a tier
-   * forever; contention past {@link LOCK_WAIT_MS} is refused rather than
-   * queued, because a commit that cannot land in two seconds is better retried
-   * by the caller with fresh state.
+   * into an atomic step across processes. A lock whose owner is dead (or whose
+   * mtime is older than {@link LOCK_STALE_MS} without a usable pid) is
+   * reclaimed, so a crashed writer cannot lock a tier forever; contention past
+   * {@link LOCK_WAIT_MS} is refused rather than queued.
    */
   async #withLock<T>(location: TierLocation, action: () => T): Promise<T> {
     const lockPath = join(location.dir, LOCK_FILE)
@@ -574,8 +615,12 @@ export class MemoryRuntime {
         break
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-        if (this.#isStaleLock(lockPath)) {
-          try { rmSync(lockPath, { force: true }) } catch { /* raced with another reclaimer */ }
+        this.#assertLockPath(lockPath, location.tier)
+        if (this.#isStaleLock(lockPath, location.tier)) {
+          try {
+            const stat = lstatSync(lockPath, { throwIfNoEntry: false })
+            if (stat !== undefined && !stat.isSymbolicLink() && stat.isFile()) unlinkSync(lockPath)
+          } catch { /* raced with another reclaimer */ }
           continue
         }
         if (Date.now() >= deadline) {
@@ -594,9 +639,23 @@ export class MemoryRuntime {
     }
   }
 
+  /** Refuse a symlink or non-regular file planted at the lock path. */
+  #assertLockPath(lockPath: string, tier: MemoryTier): void {
+    const stat = lstatSync(lockPath, { throwIfNoEntry: false })
+    if (stat === undefined) return
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new MemoryError(
+        `the ${tier} memory lock at ${lockPath} is a symbolic link or not a regular file; refusing to follow it. Remove it and retry.`,
+        'MEMORY_STORE_ESCAPE',
+      )
+    }
+  }
+
   /** Remove the lock only if it still holds this process's token. */
   #releaseLock(lockPath: string, token: string): void {
     try {
+      const stat = lstatSync(lockPath, { throwIfNoEntry: false })
+      if (stat === undefined || stat.isSymbolicLink() || !stat.isFile()) return
       const raw = readFileSync(lockPath, 'utf8')
       let ownerToken: unknown
       try { ownerToken = (JSON.parse(raw) as { token?: unknown }).token } catch { ownerToken = undefined }
@@ -605,7 +664,8 @@ export class MemoryRuntime {
   }
 
   /** Whether the lock belongs to a dead process (or is a stale legacy entry). */
-  #isStaleLock(lockPath: string): boolean {
+  #isStaleLock(lockPath: string, tier: MemoryTier): boolean {
+    this.#assertLockPath(lockPath, tier)
     let raw: string
     try {
       raw = readFileSync(lockPath, 'utf8')
@@ -622,7 +682,8 @@ export class MemoryRuntime {
     }
     if (pid !== undefined && pid > 0) return !isProcessAlive(pid)
     try {
-      return Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS
+      const stat = lstatSync(lockPath, { throwIfNoEntry: false })
+      return stat !== undefined && !stat.isSymbolicLink() && Date.now() - stat.mtimeMs > LOCK_STALE_MS
     } catch {
       return false
     }
@@ -633,23 +694,30 @@ export class MemoryRuntime {
    *
    * Keeps at most {@link MAX_HISTORY_FILES} backups and {@link MAX_HISTORY_BYTES}
    * of backup bytes, deleting the oldest first — backup names are timestamps, so
-   * lexical order is chronological. Called after a successful backup; its
-   * failures are contained by the caller.
+   * lexical order is chronological. Only regular files are considered and each
+   * deletion re-validates the path.
    */
-  #pruneHistory(historyDir: string): void {
+  #pruneHistory(historyDir: string, resolvedHistoryDir: string): void {
     const names = readdirSync(historyDir).filter(name => name.endsWith('.json')).sort()
     let total = 0
     const sizes = new Map<string, number>()
     for (const name of names) {
-      const size = statSync(join(historyDir, name)).size
-      sizes.set(name, size)
-      total += size
+      const path = join(historyDir, name)
+      try {
+        const stat = lstatSync(path, { throwIfNoEntry: false })
+        if (stat === undefined || stat.isSymbolicLink() || !stat.isFile()) continue
+        sizes.set(name, stat.size)
+        total += stat.size
+      } catch { /* ignore races with external cleanup */ }
     }
     const remove = (name: string): void => {
-      try { rmSync(join(historyDir, name), { force: true }) } catch { /* already gone */ }
-      total -= sizes.get(name) ?? 0
+      const path = join(historyDir, name)
+      try {
+        if (removeSafeFile(path, resolvedHistoryDir, 'a memory history backup')) {
+          total -= sizes.get(name) ?? 0
+        }
+      } catch { /* already gone or no longer safe */ }
     }
-    // Oldest first.
     while (names.length > MAX_HISTORY_FILES) remove(names.shift()!)
     for (const name of names) {
       if (total <= MAX_HISTORY_BYTES) break
