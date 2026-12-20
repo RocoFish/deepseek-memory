@@ -141,6 +141,7 @@ export declare class MemoryRuntime {
         entries: number;
         liveEntries: number;
         liveOverflow: number;
+        nonInjectableLive: number;
         revision: number;
         readable: boolean;
     }[];

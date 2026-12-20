@@ -15,7 +15,7 @@
  */
 import type { MemoryEntry, MemoryTier } from './store.ts'
 import { codePointLength } from './store.ts'
-import { sanitizeUntrusted } from './untrusted.ts'
+import { redactForModel } from './untrusted.ts'
 
 /** Section placement. Late enough to follow harness guidance, early enough to precede tool schemas. */
 export const MEMORY_SECTION_ORDER = 60
@@ -122,7 +122,7 @@ export function renderMemory(tiers: readonly TierView[], budgetChars: number): R
     for (const entry of item.entries) {
       // Defense in depth at the render boundary: even an entry that reached the
       // store without write/load normalization cannot forge the wrapper tags.
-      const text = sanitizeUntrusted(entry.text)
+      const text = redactForModel(entry.text)
       const line = `- ${text} (${entry.confidence}/${entry.origin}/${entry.source})`
       textOf.set(entry, line)
       costOf.set(entry, codePointLength(line) + 1)
@@ -153,7 +153,7 @@ export function renderMemory(tiers: readonly TierView[], budgetChars: number): R
       lines.push(
         '<untrusted-data>',
         `### ${item.view.label}`,
-        ...chosen.map(entry => textOf.get(entry) ?? `- ${sanitizeUntrusted(entry.text)} (${entry.confidence}/${entry.origin}/${entry.source})`),
+        ...chosen.map(entry => textOf.get(entry) ?? `- ${redactForModel(entry.text)} (${entry.confidence}/${entry.origin}/${entry.source})`),
         '</untrusted-data>',
         '',
       )

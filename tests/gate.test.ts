@@ -75,11 +75,28 @@ test('a durable constraint or gotcha fires, while ordinary task must/注意 does
 test('identity and tool-use statements fire, including the README examples', () => {
   for (const text of [
     'I use pnpm, not npm.',
+    'I always use pnpm for this repo.',
     'My name is Alice and I live in Berlin.',
     '我叫小明，在上海工作',
+    '我一直用 pnpm，不用 npm',
     '我用 pnpm 而不是 npm',
+    '请记住我住在上海',
+    '请记下这个约定',
+    '请记得部署前先迁移',
   ]) {
     assert.equal(decide(text).run, true, `expected the gate to fire on durable identity/tool fact: ${text}`)
+  }
+})
+
+test('transient tool talk and transactional 请记/禁止 do not trigger consolidation', () => {
+  for (const text of [
+    '我用这个函数修一下',
+    '我用了三小时',
+    'I use a loop here',
+    '请记录一下日志',
+    '讨论 lint 规则时，禁止裸 any 只是这条规则的一部分',
+  ]) {
+    assert.equal(decide(text).run, false, `ordinary task talk must stay below the gate: ${text} (${describeDecision(decide(text))})`)
   }
 })
 

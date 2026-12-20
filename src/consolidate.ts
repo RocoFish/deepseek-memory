@@ -27,7 +27,7 @@ import type { MemoryRuntime } from './runtime.ts'
 import { resolveEffective } from './scope.ts'
 import { MemoryError, type MemoryTier } from './store.ts'
 import { runChildConsolidation, type ChildRegistry, type SubagentConsolidator } from './subagent.ts'
-import { sanitizeUntrusted, wrapUntrusted } from './untrusted.ts'
+import { redactForModel, sanitizeUntrusted, wrapUntrusted } from './untrusted.ts'
 
 /** Hard cap on proposals applied from one run, so one bad run cannot rewrite a whole store. */
 export const MAX_ACTIONS_PER_RUN = 8
@@ -82,7 +82,7 @@ function renderStore(runtime: MemoryRuntime, projectDir?: string | null): string
     const entries = store.entries().filter(entry => effective.has(entry.id))
     parts.push(`### ${tier} (${entries.length} entries)`)
     if (entries.length === 0) parts.push('(empty)')
-    else for (const entry of entries) parts.push(`${entry.id}: ${entry.text}`)
+    else for (const entry of entries) parts.push(`${entry.id}: ${redactForModel(entry.text)}`)
     parts.push('')
   }
   return parts.join('\n').trimEnd() || '(no tier enabled)'

@@ -214,7 +214,7 @@ test('v2 fields normalize on load and bad scope falls back to the tier default',
       {
         id: 'x', text: 'a v2 card', origin: 'user',
         scope: 'nonsense', subject: '  ', key: '', status: 'weird', confidence: 'odd', source: 'alien',
-        supersedes: ['a', 7, 'b'],
+        supersedes: ['a', 'b'],
       },
     ],
   }, 'test')
@@ -225,7 +225,25 @@ test('v2 fields normalize on load and bad scope falls back to the tier default',
   assert.equal(entry.status, 'active')
   assert.equal(entry.confidence, 'high')
   assert.equal(entry.source, 'user')
-  assert.deepEqual(entry.supersedes, ['a', 'b'], 'non-string supersedes entries are dropped')
+  assert.deepEqual(entry.supersedes, ['a', 'b'])
+})
+
+test('load rejects non-string tags and supersedes instead of dropping them', () => {
+  for (const bad of [
+    { tags: ['ok', 7] },
+    { tags: 'not-an-array' },
+    { supersedes: ['ok', 7] },
+    { supersedes: 'not-an-array' },
+  ]) {
+    assert.throws(
+      () => fresh().load({
+        format: STORE_FORMAT,
+        entries: [{ id: 'x', text: 'a fact', origin: 'user', ...bad }],
+      }, 'test'),
+      (error: unknown) => error instanceof MemoryError && error.code === 'MEMORY_STORE_MALFORMED',
+      JSON.stringify(bad),
+    )
+  }
 })
 
 test('add derives registration from the tier and rejects scopes that do not belong', () => {

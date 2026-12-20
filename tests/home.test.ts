@@ -23,19 +23,32 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { dirname, join } from 'node:path'
-import { resolveHome, resolveHomeFromEnv } from '../src/index.ts'
+import { readSessionCwd, resolveCwd, resolveHome, resolveHomeFromEnv } from '../src/index.ts'
+
+const absolutePath = (value: string) => process.platform === 'win32' ? value : `/${value.replace(/^[A-Za-z]:[\\/]/, '')}`
 
 // Windows-style candidates: only meaningful on Windows, where `node:path`
 // produces backslash paths. Composing expectations with `join` keeps these
 // assertions correct on both platforms.
-test('DSH_HOME wins over every derived candidate', () => {
+test('DSH_HOME wins over every derived candidate when it is absolute', () => {
+  const explicit = absolutePath('X:\\explicit-home')
   assert.deepEqual(
     resolveHomeFromEnv({
-      DSH_HOME: 'X:\\explicit-home',
+      DSH_HOME: explicit,
       DSH_PROFILE_DIR: 'X:\\profiles\\desktop',
       USERPROFILE: 'X:\\Users\\someone',
     }),
-    { home: 'X:\\explicit-home', source: 'DSH_HOME' },
+    { home: explicit, source: 'DSH_HOME' },
+  )
+})
+
+test('a relative DSH_HOME is ignored instead of rooting memory under the cwd', () => {
+  for (const relative of ['./foo', '../shared', 'relative-home']) {
+    assert.deepEqual(resolveHomeFromEnv({ DSH_HOME: relative }), { home: undefined, source: 'unset' })
+  }
+  assert.deepEqual(
+    resolveHomeFromEnv({ DSH_HOME: './foo', DSH_PROFILE_DIR: '/home/someone/.dsh/profiles/desktop' }),
+    { home: '/home/someone/.dsh', source: 'DSH_PROFILE_DIR parent' },
   )
 })
 
@@ -125,18 +138,32 @@ test('with nothing in the environment the resolver reports unset, not a guess', 
   assert.deepEqual(resolveHomeFromEnv(undefined), { home: undefined, source: 'unset' })
 })
 
-test('a published dshHome service is the final fallback', () => {
+test('a published dshHome service is the final fallback only when absolute', () => {
   // The service can only win when the environment offers nothing, so this asserts
   // both halves: it is used as a last resort, and it never overrides the
   // environment.
+  const serviceHome = absolutePath('X:\\service-home')
+  const fromEnv = absolutePath('X:\\from-env')
   assert.deepEqual(
-    resolveHome({}, 'X:\\service-home'),
-    { home: 'X:\\service-home', source: 'dshHome service' },
+    resolveHome({}, serviceHome),
+    { home: serviceHome, source: 'dshHome service' },
   )
   assert.deepEqual(
-    resolveHome({ DSH_HOME: 'X:\\from-env' }, 'X:\\service-home'),
-    { home: 'X:\\from-env', source: 'DSH_HOME' },
+    resolveHome({ DSH_HOME: fromEnv }, serviceHome),
+    { home: fromEnv, source: 'DSH_HOME' },
   )
-  // A blank service value is unset, not an empty home.
+  // A blank or relative service value is unset, not an empty/relative home.
   assert.deepEqual(resolveHome({}, '  '), { home: undefined, source: 'unset' })
+  assert.deepEqual(resolveHome({}, './service-home'), { home: undefined, source: 'unset' })
+})
+
+test('relative session and service cwd values are ignored with a warning', () => {
+  const warnings: string[] = []
+  assert.equal(readSessionCwd({ header: { cwd: './project' } }), undefined)
+  assert.equal(resolveCwd(() => './project', message => warnings.push(message)), undefined)
+  assert.match(warnings[0] ?? '', /not an absolute path/)
+
+  const valid = absolutePath('X:\\project')
+  assert.equal(readSessionCwd({ header: { cwd: valid } }), valid)
+  assert.equal(resolveCwd(() => valid), valid)
 })

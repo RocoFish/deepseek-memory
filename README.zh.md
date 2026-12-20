@@ -37,7 +37,7 @@
 | 部件 | 行为 |
 | --- | --- |
 | **两层记忆** | `user`（`$DSH_HOME/memory/`）记“这个人是谁”；`project`（`<cwd>/.dsh-memory/`）记这个仓库的约定与决策。 |
-| **工具** | `memory_add`、`memory_update`、`memory_delete`、`memory_list`、`memory_search`、`memory_status`，以及用于裁决冲突、回滚和带库出行的 `memory_conflicts`、`memory_arbitrate`、`memory_snapshot`、`memory_restore`、`memory_export`。`memory_add` 支持可选 `subject` 与 `key`（`memory_update` 也可改两者），同 `(subject, key)` 的卡片参与冲突裁决；`tier: "auto"` 在可用时优先落到 user 层；`memory_list` 显示每张卡的户籍、状态和 `confidence/origin/source`；`memory_status` 报告作用域越界和超限恢复状态，但不替你处理。 |
+| **工具** | `memory_add`、`memory_update`、`memory_delete`、`memory_list`、`memory_search`、`memory_status`，以及用于裁决冲突、回滚和带库出行的 `memory_conflicts`、`memory_arbitrate`、`memory_snapshot`、`memory_restore`、`memory_export`。`memory_add` 支持可选 `subject` 与 `key`（`memory_update` 也可改两者），同 `(subject, key)` 的卡片参与冲突裁决；`tier: "auto"` 在可用时优先落到 user 层；`memory_list` 显示每张卡的户籍、状态和 `confidence/origin/source`；`memory_status` 报告作用域越界、超限恢复状态以及仍占额度但不注入的活卡，但不替你处理。 |
 | **注入** | 一个 `systemPrompt` 区段，其 `text` 是**每次装配时求值的 provider**。不往会话历史里写任何东西。 |
 | **轮末整理** | 由一个**受限 child agent** 只通过记忆工具审阅刚结束的那一轮。 |
 | **明文存储** | 库是可读 JSON，可手改、可 git diff；每次改动保留上一版。 |
@@ -184,9 +184,10 @@ subagent 的部署也能整理。
   突破自身容器、自我升格为系统指令。记忆工具结果（`memory_list`、`memory_search`、
   `memory_conflicts`、恢复预览和更新回显）在返回模型前也同样包进
   `<untrusted-data>` 边界。
-- **密钥在写入阶段即被拒绝**。凭据形状文本（GitHub/OpenAI/AWS/Slack token、私钥块）
-  会在新增、更新和恢复路径上以 `MEMORY_SECRET_DETECTED` 被拒绝；导出端的脱敏继续
-  作为第二道防线。
+- **密钥写入时拒绝、读取时脱敏**。凭据形状文本（GitHub/OpenAI/AWS/Slack token、
+  私钥块）会在新增、更新和恢复路径上以 `MEMORY_SECRET_DETECTED` 被拒绝。磁盘上已有
+  的旧密钥或手改密钥仍可加载，但提示词和记忆工具输出会把它们显示为 `[REDACTED:…]`，
+  磁盘原文保持不变；导出端的脱敏继续作为第二道防线。
 - **拒绝而非截断**。加载时的校验会拒绝非法条目和越界存储（条目数量/大小、标签数量/
   长度、id 长度、`supersedes` 数量与单项长度、`sourceSession` 长度），而不是悄悄
   丢弃或截断它们。失败模式是**fail-closed**：非法的库会让该层在本次会话中停用并由
@@ -200,9 +201,9 @@ subagent 的部署也能整理。
   快照目录内普通文件。
 - **原子化、串行化且不阻塞宿主的写入**。所有生产写入都经过
   `MemoryRuntime.commitMutation()`：进程内 per-tier 队列与跨进程锁文件（记录持有者
-  PID 和随机 token）把“校验-修改-验证-写盘”整个序列串行化。等待使用
-  `setTimeout`，不会阻塞宿主事件循环；死进程的锁按 PID 存活状态回收，释放时只删除
-  仍带本次 token 的锁。锁内会重新校验路径、比较磁盘文件与已加载状态、在全新工作
+  PID、创建时间、Linux 进程启动时间和随机 token）把“校验-修改-验证-写盘”整个序列
+  串行化。等待使用 `setTimeout`，不会阻塞宿主事件循环；死进程的锁、被复用的 PID，
+  或超过 5 分钟上限的锁会在确认原始字节未变后回收，释放时只删除仍带本次 token 的锁。锁内会重新校验路径、比较磁盘文件与已加载状态、在全新工作
   store 上执行修改、用严格 loader 和文件字节上限校验序列化结果、写 history，再用唯一
   临时文件原子 rename；只有 rename 成功后才更新缓存，中断的写入不会留下半个文件。
 - **拒绝丢失更新与手动编辑**。如果本会话加载之后另一个进程提交过同一层，或者文件
@@ -220,8 +221,9 @@ subagent 的部署也能整理。
   **工具门**上强制执行，而非依赖模型自律：预算用尽后，后续的 `memory_*` 写入直接
   抛错，运行就以已生效的改动收尾。
 - **记忆层位置绝不靠猜，项目层按会话隔离**。两层都不回退到工作目录：用户层解析
-  `DSH_HOME` 和一条固定的 well-known home 链（profile 目录必须是绝对路径），项目层
-  使用每个会话自己的 `header.cwd`；定位不成立的层保持**关闭并明说**。store 缓存按
+  `DSH_HOME`、`dshHome` 服务和一条固定的 well-known home 链；`DSH_HOME`、服务值、
+  会话 `header.cwd` 与宿主 `cwd` 服务必须是当前平台上的绝对路径（profile 目录也必须
+  是绝对路径）。相对路径会被忽略并告警；定位不成立的层保持**关闭并明说**。store 缓存按
   `(tier, 项目目录)` 键化，两个同时打开的项目不会互相覆盖，也不会在写入途中把对方
   的缓存清掉。
 - **导出不出根目录、绝不覆盖**。`memory_export` 只写 `<snapshots>/exports` 下的目录：

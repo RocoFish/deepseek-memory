@@ -395,6 +395,82 @@ test('the per-run mutation budget gates writes only while armed', async () => {
   } finally { box.cleanup() }
 })
 
+test('a live-PID lock older than the maximum age is reclaimed', async () => {
+  const box = sandbox()
+  try {
+    await box.runtime.commitMutation('project', undefined, store => store.add({ text: 'first fact', origin: 'user', now: 1 }))
+    const lockPath = join(box.cwd, PROJECT_MEMORY_DIR, LOCK_FILE)
+    writeFileSync(lockPath, JSON.stringify({
+      pid: process.pid,
+      token: 'old-live-pid-lock',
+      createdAt: Date.now() - 10 * 60_000,
+    }))
+    await box.runtime.commitMutation('project', undefined, store => store.add({ text: 'after stale lock', origin: 'user', now: 2 }))
+    const onDisk = JSON.parse(readFileSync(join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE), 'utf8'))
+    assert.equal(onDisk.entries.length, 2)
+    assert.equal(existsSync(lockPath), false)
+  } finally { box.cleanup() }
+})
+
+test('a reused PID with a mismatched Linux starttime is reclaimed', { skip: process.platform !== 'linux' }, async () => {
+  const box = sandbox()
+  try {
+    await box.runtime.commitMutation('project', undefined, store => store.add({ text: 'first fact', origin: 'user', now: 1 }))
+    const lockPath = join(box.cwd, PROJECT_MEMORY_DIR, LOCK_FILE)
+    writeFileSync(lockPath, JSON.stringify({
+      pid: process.pid,
+      token: 'reused-pid-lock',
+      createdAt: Date.now(),
+      starttime: '0',
+    }))
+    await box.runtime.commitMutation('project', undefined, store => store.add({ text: 'after reused pid lock', origin: 'user', now: 2 }))
+    const onDisk = JSON.parse(readFileSync(join(box.cwd, PROJECT_MEMORY_DIR, STORE_FILE), 'utf8'))
+    assert.equal(onDisk.entries.length, 2)
+    assert.equal(existsSync(lockPath), false)
+  } finally { box.cleanup() }
+})
+
+test('unscoped mutation budget does not gate or relabel calls with another agent id', async () => {
+  const box = sandbox()
+  try {
+    const add = createMemoryTools(box.runtime).find(candidate => candidate.name === 'memory_add')
+    assert.ok(add)
+    box.runtime.armMutationBudget(1)
+    const foreign = { agent: { id: 'unrelated-agent' } }
+    await add.execute({ text: 'other session first fact', tier: 'project' }, foreign)
+    await add.execute({ text: 'other session second fact', tier: 'project' }, foreign)
+    const entries = box.runtime.store('project').entries()
+    assert.equal(entries.length, 2, 'the unscoped cap must not gate a different agent id')
+    for (const entry of entries) {
+      assert.equal(entry.origin, 'assistant')
+      assert.equal(entry.confidence, 'high')
+      assert.equal(entry.source, 'assistant')
+    }
+
+    // A call with no agent id still uses the unscoped legacy budget.
+    await add.execute({ text: 'legacy unscoped first fact', tier: 'project' }, undefined)
+    await assert.rejects(
+      () => add.execute({ text: 'legacy unscoped second fact', tier: 'project' }, undefined),
+      (error: unknown) => error instanceof Error && 'code' in error && (error as { code: string }).code === 'MEMORY_RUN_BUDGET_EXHAUSTED',
+    )
+  } finally { box.cleanup() }
+})
+
+test('multiple scoped mutation budgets fail closed when the call has no agent id', () => {
+  const box = sandbox()
+  try {
+    box.runtime.armMutationBudget(2, 'child-a')
+    box.runtime.armMutationBudget(2, 'child-b')
+    assert.equal(box.runtime.isConsolidatorCall('unrelated-agent'), false)
+    assert.equal(box.runtime.isConsolidatorCall('child-a'), true)
+    assert.throws(
+      () => box.runtime.gateMutation(),
+      (error: unknown) => error instanceof Error && 'code' in error && (error as { code: string }).code === 'MEMORY_MUTATION_BUDGET_AMBIGUOUS',
+    )
+    box.runtime.gateMutation('child-a')
+  } finally { box.cleanup() }
+})
+
 function exaddirSafe(dir: string): string[] {
   try {
     return readdirSync(dir)

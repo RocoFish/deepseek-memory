@@ -15,7 +15,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type { MemoryConfig } from './config.ts'
 import {
   assertSafeDirectory,
@@ -24,7 +24,7 @@ import {
   removeSafeFile,
   resolveExistingPath,
 } from './path-guard.ts'
-import { MemoryError, MemoryStore, MISSING_FILE_FINGERPRINT, type MemoryEntry, type MemoryTier } from './store.ts'
+import { MemoryError, MemoryStore, MISSING_FILE_FINGERPRINT, TIER_SCOPES, type MemoryEntry, type MemoryTier } from './store.ts'
 
 /** Directory (under `$DSH_HOME`) holding the user tier. */
 export const USER_MEMORY_DIR = 'memory'
@@ -65,6 +65,29 @@ const LOCK_RETRY_MS = 25
  * dead writer cannot lock a tier forever.
  */
 const LOCK_STALE_MS = 30_000
+
+/**
+ * Even a live PID's lock is reclaimed after this long. A commit is a small
+ * local write; a lock older than several minutes is a leftover, or the PID was
+ * reused by an unrelated process.
+ */
+const LOCK_MAX_AGE_MS = 5 * 60_000
+
+/** Linux `/proc/<pid>/stat` starttime, used to detect PID reuse. */
+function readProcessStartTime(pid: number): string | undefined {
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0) return undefined
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const end = stat.lastIndexOf(')')
+    if (end === -1) return undefined
+    const fields = stat.slice(end + 1).trim().split(/\s+/)
+    // After ")": field 3 is state at index 0, so field 22 (starttime) is 19.
+    const value = fields[19]
+    return value !== undefined && value !== '' ? value : undefined
+  } catch {
+    return undefined
+  }
+}
 
 /** SHA-256 of one file's exact bytes, or the missing-file sentinel. */
 function fingerprintBytes(bytes: Buffer | undefined): string {
@@ -354,9 +377,9 @@ export class MemoryRuntime {
    */
   isConsolidatorCall(agentId?: string): boolean {
     if (agentId !== undefined) {
-      return this.#scopedMutationBudgets.has(agentId) || this.#unscopedMutationBudget !== undefined
+      return this.#scopedMutationBudgets.has(agentId)
     }
-    return this.#unscopedMutationBudget !== undefined || this.#scopedMutationBudgets.size > 0
+    return this.#unscopedMutationBudget !== undefined || this.#scopedMutationBudgets.size === 1
   }
 
   /**
@@ -371,16 +394,26 @@ export class MemoryRuntime {
   gateMutation(agentId?: string): void {
     let remaining: number | undefined
     let consume: ((next: number) => void) | undefined
-    if (agentId !== undefined && this.#scopedMutationBudgets.has(agentId)) {
+    if (agentId !== undefined) {
+      if (!this.#scopedMutationBudgets.has(agentId)) return
       remaining = this.#scopedMutationBudgets.get(agentId)
       consume = (next) => { this.#scopedMutationBudgets.set(agentId, next) }
-    } else if (this.#unscopedMutationBudget !== undefined) {
-      remaining = this.#unscopedMutationBudget
-      consume = (next) => { this.#unscopedMutationBudget = next }
-    } else if (agentId === undefined && this.#scopedMutationBudgets.size === 1) {
-      const [scope, value] = this.#scopedMutationBudgets.entries().next().value!
-      remaining = value
-      consume = (next) => { this.#scopedMutationBudgets.set(scope, next) }
+    } else {
+      if (this.#scopedMutationBudgets.size > 1
+        || (this.#scopedMutationBudgets.size === 1 && this.#unscopedMutationBudget !== undefined)) {
+        throw new MemoryError(
+          'multiple consolidation runs are active and this memory tool call has no agent id, so its budget cannot be determined. The write was refused instead of guessing which run to charge.',
+          'MEMORY_MUTATION_BUDGET_AMBIGUOUS',
+        )
+      }
+      if (this.#scopedMutationBudgets.size === 1) {
+        const [scope, value] = this.#scopedMutationBudgets.entries().next().value!
+        remaining = value
+        consume = (next) => { this.#scopedMutationBudgets.set(scope, next) }
+      } else if (this.#unscopedMutationBudget !== undefined) {
+        remaining = this.#unscopedMutationBudget
+        consume = (next) => { this.#unscopedMutationBudget = next }
+      }
     }
     if (remaining === undefined || consume === undefined) return
     if (remaining <= 0) {
@@ -595,10 +628,10 @@ export class MemoryRuntime {
    *
    * The lock is an exclusive-create file: every process taking this path agrees
    * to create it first and remove it when done, which turns check-then-write
-   * into an atomic step across processes. A lock whose owner is dead (or whose
-   * mtime is older than {@link LOCK_STALE_MS} without a usable pid) is
-   * reclaimed, so a crashed writer cannot lock a tier forever; contention past
-   * {@link LOCK_WAIT_MS} is refused rather than queued.
+   * into an atomic step across processes. A lock whose owner is dead, whose
+   * Linux start time no longer matches its PID (PID reuse), or whose age exceeds
+   * {@link LOCK_MAX_AGE_MS} is reclaimed, so a crashed writer cannot lock a tier
+   * forever; contention past {@link LOCK_WAIT_MS} is refused rather than queued.
    */
   async #withLock<T>(location: TierLocation, action: () => T): Promise<T> {
     const lockPath = join(location.dir, LOCK_FILE)
@@ -608,7 +641,12 @@ export class MemoryRuntime {
       try {
         const handle = openSync(lockPath, 'wx', 0o600)
         try {
-          writeFileSync(handle, JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }))
+          writeFileSync(handle, JSON.stringify({
+            pid: process.pid,
+            token,
+            createdAt: Date.now(),
+            starttime: readProcessStartTime(process.pid),
+          }))
         } finally {
           closeSync(handle)
         }
@@ -616,11 +654,8 @@ export class MemoryRuntime {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
         this.#assertLockPath(lockPath, location.tier)
-        if (this.#isStaleLock(lockPath, location.tier)) {
-          try {
-            const stat = lstatSync(lockPath, { throwIfNoEntry: false })
-            if (stat !== undefined && !stat.isSymbolicLink() && stat.isFile()) unlinkSync(lockPath)
-          } catch { /* raced with another reclaimer */ }
+        const observed = this.#lockState(lockPath, location.tier)
+        if (observed.stale && this.#reclaimLock(lockPath, observed.raw, location.tier)) {
           continue
         }
         if (Date.now() >= deadline) {
@@ -663,27 +698,67 @@ export class MemoryRuntime {
     } catch { /* already released or reclaimed */ }
   }
 
-  /** Whether the lock belongs to a dead process (or is a stale legacy entry). */
-  #isStaleLock(lockPath: string, tier: MemoryTier): boolean {
+  /** Read one lock and decide whether it can be reclaimed, keeping its raw bytes for compare-and-delete. */
+  #lockState(lockPath: string, tier: MemoryTier): { stale: boolean; raw: string } {
     this.#assertLockPath(lockPath, tier)
     let raw: string
     try {
       raw = readFileSync(lockPath, 'utf8')
     } catch {
-      return false
+      return { stale: false, raw: '' }
     }
     let pid: number | undefined
+    let createdAt: number | undefined
+    let starttime: string | undefined
     try {
-      const parsed = JSON.parse(raw) as { pid?: unknown }
-      if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid)) pid = parsed.pid
+      const parsed = JSON.parse(raw) as unknown
+      if (parsed !== null && typeof parsed === 'object') {
+        const record = parsed as Record<string, unknown>
+        if (typeof record.pid === 'number' && Number.isInteger(record.pid)) pid = record.pid
+        if (typeof record.createdAt === 'number' && Number.isFinite(record.createdAt)) createdAt = record.createdAt
+        if (typeof record.starttime === 'string' && record.starttime !== '') starttime = record.starttime
+      }
     } catch {
       const legacy = Number(raw.trim())
       if (Number.isInteger(legacy) && legacy > 0) pid = legacy
     }
-    if (pid !== undefined && pid > 0) return !isProcessAlive(pid)
+    let statMtimeMs: number | undefined
     try {
       const stat = lstatSync(lockPath, { throwIfNoEntry: false })
-      return stat !== undefined && !stat.isSymbolicLink() && Date.now() - stat.mtimeMs > LOCK_STALE_MS
+      if (stat === undefined || stat.isSymbolicLink() || !stat.isFile()) return { stale: false, raw }
+      statMtimeMs = stat.mtimeMs
+    } catch {
+      return { stale: false, raw }
+    }
+    if (pid !== undefined && pid > 0) {
+      if (!isProcessAlive(pid)) return { stale: true, raw }
+      if (starttime !== undefined) {
+        const currentStart = readProcessStartTime(pid)
+        if (currentStart !== undefined && currentStart !== starttime) return { stale: true, raw }
+      }
+      const age = createdAt !== undefined
+        ? Date.now() - createdAt
+        : statMtimeMs !== undefined ? Date.now() - statMtimeMs : undefined
+      if (age !== undefined && age > LOCK_MAX_AGE_MS) return { stale: true, raw }
+      return { stale: false, raw }
+    }
+    return { stale: statMtimeMs !== undefined && Date.now() - statMtimeMs > LOCK_STALE_MS, raw }
+  }
+
+  /**
+   * Delete a stale lock only if the file still has the exact bytes observed
+   * when it was classified stale. Re-reading prevents a reclaimer from
+   * deleting a fresh lock created by another process after a race.
+   */
+  #reclaimLock(lockPath: string, observedRaw: string, tier: MemoryTier): boolean {
+    try {
+      this.#assertLockPath(lockPath, tier)
+      const currentRaw = readFileSync(lockPath, 'utf8')
+      if (currentRaw !== observedRaw) return false
+      const stat = lstatSync(lockPath, { throwIfNoEntry: false })
+      if (stat === undefined || stat.isSymbolicLink() || !stat.isFile()) return false
+      unlinkSync(lockPath)
+      return true
     } catch {
       return false
     }
@@ -749,9 +824,20 @@ export class MemoryRuntime {
     entries: number
     liveEntries: number
     liveOverflow: number
+    nonInjectableLive: number
     revision: number
     readable: boolean
   }[] {
+    const effectiveProjectDir = this.#projectDirFor(projectDir)
+    const subject = effectiveProjectDir === undefined ? undefined : basename(effectiveProjectDir).toLowerCase()
+    const hiddenLive = (tier: MemoryTier, store: MemoryStore): number => store.entries().filter((entry) => {
+      if (entry.status !== 'active' && entry.status !== 'disputed') return false
+      if (!TIER_SCOPES[tier].includes(entry.scope)) return true
+      if (entry.scope === 'personal-topic') {
+        return subject === undefined || entry.subject.trim().toLowerCase() !== subject
+      }
+      return false
+    }).length
     return this.enabledTiers(projectDir).map((tier) => {
       const location = this.#location(tier, projectDir)
       try {
@@ -763,6 +849,7 @@ export class MemoryRuntime {
           entries: store.size,
           liveEntries: store.liveCount,
           liveOverflow: store.liveOverflow,
+          nonInjectableLive: hiddenLive(tier, store),
           revision: store.revision,
           readable: true,
         }
@@ -774,6 +861,7 @@ export class MemoryRuntime {
           entries: 0,
           liveEntries: 0,
           liveOverflow: 0,
+          nonInjectableLive: 0,
           revision: 0,
           readable: false,
         }

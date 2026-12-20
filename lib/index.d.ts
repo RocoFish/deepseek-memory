@@ -94,8 +94,25 @@ export declare function resolveHome(env: Readonly<Record<string, string | undefi
  * is the standard Windows home and `.dsh` is the harness's documented directory
  * name, so the derived path matches an unmodified installation.
  */
-export declare function resolveDshHome(safeGet: <T>(key: string) => T | undefined): {
+export declare function resolveDshHome(safeGet: <T>(key: string) => T | undefined, warn?: (message: string) => void): {
     home: string | undefined;
     source: HomeSource;
 };
+export declare function readSessionCwd(session: unknown): string | undefined;
+/**
+ * The project directory the project tier lives under.
+ *
+ * Uses a host-provided `cwd` service when one exists, otherwise waits for the
+ * session's own record: {@link readSessionCwd} supplies it once a session event
+ * arrives, and the getter reads it on demand. It deliberately never falls back
+ * to `process.cwd()`, which describes how the host was launched rather than
+ * which project is open.
+ *
+ * `undefined` disables the project tier entirely, on the same principle as the
+ * user tier: a tier whose location cannot be established is a tier that stays off.
+ * Writing memory into the wrong tree is worse than not having project memory —
+ * the entries are then invisible where they are wanted and misleading where they
+ * are found.
+ */
+export declare function resolveCwd(safeGet: (key: string) => unknown, warn?: (message: string) => void): string | undefined;
 export { MemoryError };

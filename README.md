@@ -42,7 +42,7 @@ instructions, no "as I said before".
 | Piece | Behaviour |
 | --- | --- |
 | **Two tiers** | `user` (`$DSH_HOME/memory/`) for who the person is; `project` (`<cwd>/.dsh-memory/`) for this repository's conventions and decisions. |
-| **Tools** | `memory_add`, `memory_update`, `memory_delete`, `memory_list`, `memory_search`, `memory_status`, plus `memory_conflicts`, `memory_arbitrate`, `memory_snapshot`, `memory_restore`, `memory_export` for ruling on conflicts, rolling back, and taking the library with you. `memory_add` takes optional `subject` and `key` (and `memory_update` can change both); cards sharing `(subject, key)` compete in conflict resolution. `tier: "auto"` prefers the user tier when available. `memory_list` shows each card's registration, status, and `confidence/origin/source`; `memory_status` reports scope violations and over-limit recovery state without acting on them. |
+| **Tools** | `memory_add`, `memory_update`, `memory_delete`, `memory_list`, `memory_search`, `memory_status`, plus `memory_conflicts`, `memory_arbitrate`, `memory_snapshot`, `memory_restore`, `memory_export` for ruling on conflicts, rolling back, and taking the library with you. `memory_add` takes optional `subject` and `key` (and `memory_update` can change both); cards sharing `(subject, key)` compete in conflict resolution. `tier: "auto"` prefers the user tier when available. `memory_list` shows each card's registration, status, and `confidence/origin/source`; `memory_status` reports scope violations, over-limit recovery state, and non-injectable live cards that still count toward quota without acting on them. |
 | **Injection** | A `systemPrompt` section whose text is a *provider*, so it is recomputed at every assembly. Nothing is written into session history. |
 | **After-turn consolidation** | A restricted child agent reviews the closed turn through the memory tools alone. |
 | **Plain files** | The store is readable JSON, hand-editable, diffable in git, and every mutation keeps the previous revision. |
@@ -220,10 +220,12 @@ The guarantees that hold on `main`:
   wrapped in the same `<untrusted-data>` boundary before the model sees them.
   Nothing remembered is ever executed as a command, and no tool result from a
   memory read is shaped like one.
-- **Secrets are refused at write time.** Credential-shaped text (GitHub/OpenAI/
-  AWS/Slack tokens, private-key blocks) is rejected on add, update, and restore
-  with `MEMORY_SECRET_DETECTED`; export keeps its independent redaction as a
-  second line of defence.
+- **Secrets are refused at write time and redacted on read.** Credential-shaped
+  text (GitHub/OpenAI/AWS/Slack tokens, private-key blocks) is rejected on add,
+  update, and restore with `MEMORY_SECRET_DETECTED`. Legacy or hand-edited
+  credentials already on disk remain loadable, but prompts and memory tool
+  output mask them as `[REDACTED:…]`; the raw file is left untouched. Export
+  keeps its independent redaction as a second line of defence.
 - **Refuse, don't truncate.** Load-time validation rejects malformed entries and
   out-of-bounds stores (entry count/size, tag count/length, id length,
   `supersedes` count/entry length, `sourceSession` length) instead of silently
@@ -241,11 +243,12 @@ The guarantees that hold on `main`:
   cleanup deletes only re-validated regular files inside the snapshots directory.
 - **Atomic, serialized writes without blocking the host.** All production writes
   go through `MemoryRuntime.commitMutation()`: an in-process per-tier queue and
-  a cross-process lock file (owning PID plus random token) serialize the whole
-  check-mutate-validate-write sequence. Waiting uses `setTimeout`, so a
-  contended lock never blocks the host event loop; a dead owner's lock is
-  reclaimed by PID liveness, and release only unlinks a lock still bearing this
-  commit's token. Inside the lock the runtime validates paths, compares the
+  a cross-process lock file (owning PID, creation time, Linux process start
+  time, and random token) serialize the whole check-mutate-validate-write
+  sequence. Waiting uses `setTimeout`, so a contended lock never blocks the host
+  event loop; a dead owner's lock, a reused PID, or a lock older than the
+  five-minute ceiling is reclaimed only if its exact bytes are still unchanged,
+  and release only unlinks a lock still bearing this commit's token. Inside the lock the runtime validates paths, compares the
   on-disk file with the loaded state, mutates a fresh working store, validates
   the serialized result against the strict loader and file-size ceiling, writes
   history, and atomically renames a unique temp file. The cache is updated only
@@ -275,10 +278,11 @@ The guarantees that hold on `main`:
   run settles with what it already applied.
 - **Tier location is never guessed, and project tiers are per session.**
   Neither tier falls back to the working directory: the user tier resolves
-  `DSH_HOME` and a fixed chain of well-known homes (the profile directory must
-  be absolute), the project tier uses each session's own recorded
-  `header.cwd`, and a tier whose location cannot be established stays **off and
-  says so**. Store caches are keyed by `(tier, project directory)`, so two
+  `DSH_HOME`, the `dshHome` service, and a fixed chain of well-known homes;
+  `DSH_HOME`, the service value, the session `header.cwd`, and the host `cwd`
+  service must be absolute on the current platform (the profile directory must
+  also be absolute). Relative values are ignored with a warning, and a tier
+  whose location cannot be established stays **off and says so**. Store caches are keyed by `(tier, project directory)`, so two
   open projects never overwrite each other or invalidate each other mid-write.
   This matters for security, not just hygiene — a tier that silently rooted
   itself in whatever directory the host started in could end up committed into a

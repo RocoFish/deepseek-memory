@@ -88,8 +88,9 @@ consolidation paths and the memory-reading tool results (`memory_list`,
 Malformed entries and out-of-bounds stores are refused at load, never silently
 dropped or truncated; cards that violate their tier's scope are excluded from
 injection and refused by snapshot restore. Credential-shaped text is refused on
-add, update, and restore, while export keeps independent redaction as a second
-defence. Wrapper tags are stripped from entry text at write time and from
+add, update, and restore; credentials already present in a legacy or
+hand-edited file are masked in prompts and tool output without modifying the
+file. Export keeps independent redaction as a second defence. Wrapper tags are stripped from entry text at write time and from
 transcripts before wrapping, so neither can forge a closing tag. Export writes
 are confined to the export root, refuse symlinks and existing files, and
 exclude personal memory by default.

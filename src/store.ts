@@ -207,7 +207,13 @@ function defaultProvenance(origin: MemoryEntry['origin']): { confidence: MemoryC
 
 /** Validate a bounded readonly list of ids, such as supersedes. */
 function validateIdList(value: unknown, source: string): string[] {
-  if (!Array.isArray(value)) return []
+  if (value === undefined) return []
+  if (!Array.isArray(value)) {
+    throw new MemoryError(
+      `memory store at ${source} has a supersedes value that is not an array.`,
+      'MEMORY_STORE_MALFORMED',
+    )
+  }
   if (value.length > MAX_SUPERSEDES) {
     throw new MemoryError(
       `memory store at ${source} has a supersedes list longer than ${MAX_SUPERSEDES} ids.`,
@@ -216,7 +222,12 @@ function validateIdList(value: unknown, source: string): string[] {
   }
   const result: string[] = []
   for (const item of value) {
-    if (typeof item !== 'string') continue
+    if (typeof item !== 'string') {
+      throw new MemoryError(
+        `memory store at ${source} has a non-string supersedes id.`,
+        'MEMORY_STORE_MALFORMED',
+      )
+    }
     if (item === '' || codePointLength(item) > MAX_ID_CHARS) {
       throw new MemoryError(
         `memory store at ${source} has an invalid supersedes id; ids are limited to ${MAX_ID_CHARS} characters.`,
@@ -523,7 +534,19 @@ export class MemoryStore {
           )
         }
       }
-      const tags = validateTags(Array.isArray(entry.tags) ? entry.tags.filter(tag => typeof tag === 'string') : [], source)
+      if (entry.tags !== undefined && !Array.isArray(entry.tags)) {
+        throw new MemoryError(
+          `memory store at ${source} has tags that are not an array.`,
+          'MEMORY_STORE_MALFORMED',
+        )
+      }
+      if (Array.isArray(entry.tags) && entry.tags.some(tag => typeof tag !== 'string')) {
+        throw new MemoryError(
+          `memory store at ${source} has a non-string tag.`,
+          'MEMORY_STORE_MALFORMED',
+        )
+      }
+      const tags = validateTags(Array.isArray(entry.tags) ? entry.tags as string[] : [], source)
       const origin = normalizeOrigin(entry.origin)
       if (file.format === 1) {
         loaded.push(migrateV1Entry({

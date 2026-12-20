@@ -1,4 +1,9 @@
 /**
+ * Whether a path is absolute on the current platform. Windows requires a
+ * drive-letter root rather than a root-relative POSIX-looking path.
+ */
+export declare function isAbsolutePathForPlatform(candidate: string): boolean;
+/**
  * Resolve every symlink in `path` that can be resolved right now. Missing tail
  * components are re-appended unchanged, since a component that does not exist
  * yet cannot be a symlink.

@@ -11,8 +11,18 @@
  * @module deepseek-memory/path-guard
  */
 import { lstatSync, mkdirSync, realpathSync, unlinkSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { MemoryError } from './store.ts'
+
+/**
+ * Whether a path is absolute on the current platform. Windows requires a
+ * drive-letter root rather than a root-relative POSIX-looking path.
+ */
+export function isAbsolutePathForPlatform(candidate: string): boolean {
+  return process.platform === 'win32'
+    ? /^[A-Za-z]:[\\/]/.test(candidate)
+    : isAbsolute(candidate)
+}
 
 /**
  * Resolve every symlink in `path` that can be resolved right now. Missing tail
