@@ -29,8 +29,11 @@ relevant is present by construction.
 `memory_update`, `memory_delete`, usually called by the model on the user's
 behalf) and the after-turn consolidator (automatic). The consolidator's gate is
 a local, deterministic scan, and it is deliberately biased toward
-**under**-triggering. There is deliberately **no per-turn user-confirmation
-step**. Writes are tagged with provenance: main-model writes are
+**under**-triggering rather than keyword breadth: it recognizes explicit recall
+requests, corrections, preferences, identity/profile facts, durable tool or
+language use, project/team conventions, and standing decisions, while excluding
+transient task actions and generic technical keywords. There is deliberately
+**no per-turn user-confirmation step**. Writes are tagged with provenance: main-model writes are
 `assistant` / `high` / `assistant`, consolidator writes are `medium` /
 `assistant`, and only an explicit `memory_arbitrate` ruling grants
 `user-confirmed` / `user`. Rewriting text through `memory_update` resets that

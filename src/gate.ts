@@ -71,12 +71,20 @@ const PATTERNS: readonly Pattern[] = [
   // Durable preference or working style.
   { kind: 'preference', weight: 60, re: /我(?:更)?(?:喜欢|偏好|倾向于|习惯|不喜欢|讨厌)|我希望|请(?:尽量|总是|始终|一律|统一)|我们(?:统一|约定)|尽量(?:不要|别)/i },
   { kind: 'preference', weight: 60, re: /\bi (?:prefer|like|dislike|hate|always|never|usually)\b|\balways use\b|\bnever use\b|\bplease always\b/i },
-  // Stable identity, location, or tool-use facts worth remembering.
-  { kind: 'identity', weight: 60, re: /我叫|我是(?:一名|一个|来自)|我在.{0,24}(?:工作|生活|上学)|我住在|我一直用|我默认用|我平时用|我通常用|我固定用|我用[^。.!?！？]{1,40}(?:而不是|不用|不是)/i },
-  { kind: 'identity', weight: 60, re: /\bmy name is\b|\bi live in\b|\bi work (?:at|in|as|for)\b|\bi'?m (?:a|an|from)\b|\bi am (?:a|an|from)\b|\bi (?:always|usually|normally) use\b|\bi (?:default to|stick to)\b|\bi use [^.!?;]{1,60},\s*not\b/i },
+  // Stable identity, location, or profile facts worth remembering.
+  { kind: 'identity', weight: 60, re: /我叫|我的名字(?:是|叫)|我来自|我是(?:一名|一个|来自|.{0,12}(?:工程师|开发者|程序员|学生|老师|设计师|产品经理|医生|律师))|我在.{0,24}(?:工作|生活|上学)|我住在|我的(?:时区|职业|角色|邮箱|用户名)(?:是|为|叫)|我用[^。.!?！？]{1,40}(?:而不是|不用|不是)/i },
+  { kind: 'identity', weight: 60, re: /\bmy name is\b|\bi live in\b|\bi work (?:at|in|as|for)\b|\bi'?m (?:a|an|from|based in)\b|\bi am (?:a|an|from|based in)\b|\bmy (?:timezone|time zone|role|job|username|email) is\b|\bi (?:always|usually|normally) use\b|\bi (?:default to|stick to)\b|\bi use [^.!?;]{1,60},\s*not\b/i },
+  // Tool/language use stated as personal practice, not a transient task action.
+  { kind: 'tool-use', weight: 60, re: /(?:我|我们)(?:在)?(?:一直|通常|一般|平时|默认|主要|固定)?(?:常用|用)(?!了|过|这个|那个|它|一个|一种|一下)\s*[A-Za-z][A-Za-z0-9@._+-]{1,}/i },
+  { kind: 'tool-use', weight: 60, re: /(?:我|我们)(?:在)?(?:一直|通常|一般|平时|默认|主要|固定)?(?:常用|用)(?:中文|英文|简体中文|繁体中文|普通话|日语|英语)(?:回复|交流|沟通|写|工作)?/i },
+  { kind: 'tool-use', weight: 60, re: /\b(?:i|we)\s+(?:always |usually |normally |often |regularly )?use\s+(?!(?:a|an|the|this|that|it|my|our|your|some|any|one)\b)[a-z][a-z0-9@._+-]*\b|\bi(?:'m| am) (?:currently )?using\s+(?!(?:a|an|the|this|that|it|my|our|your|some|any|one)\b)[a-z][a-z0-9@._+-]*\b/i },
+  // Durable convention tied to a project/repository/team.
+  { kind: 'project-convention', weight: 55, re: /(?:这个|该|本|我们(?:的)?|咱们(?:的)?)?(?:项目|仓库|代码库|包|团队|组)(?:里|中)?(?:统一|默认|平时|一直)?(?:用(?!了|过|这个|那个|它|一个|一种|一下)|使用(?!了|过|这个|那个|它|一个|一种|一下)|采用(?!了|过|这个|那个|它|一个|一种|一下)|基于|依赖)/i },
+  { kind: 'project-convention', weight: 55, re: /\b(?:this|our|the)\s+(?:repo|repository|project|codebase|package|team)\s+(?:uses?|is built with|depends on|runs on|relies on)\b/i },
   // A durable decision or convention.
   { kind: 'decision', weight: 50, re: /决定|就这么定|约定|规范|规矩|标准是|统一用|默认用|以后都/i },
   { kind: 'decision', weight: 50, re: /\bwe (?:decided|agreed|settled on)\b|\bthe convention is\b|\bthe rule is\b|\bfrom now on\b|\bgoing forward\b/i },
+  { kind: 'decision', weight: 50, re: /以后[^，。,.!?！？]{0,24}(?:用|使用|采用|统一|默认|按照|遵循)/i },
   // A standing constraint stated as a rule rather than ordinary task prose.
   { kind: 'constraint', weight: 45, re: /以后[^，。,.!?！？]{0,16}(?:必须|不能|不要|别|只能|禁止)|永远(?:不要|不能|别|禁止)|务必(?:记住|遵守)|一定要(?:记住|遵守)|只能(?:在|用)|must not\b|\brequired to\b|\bis mandatory\b|\bgotcha\b|\bthe catch is\b|\bonly works if\b/i },
   // Ordinary task words are recorded at low weight only; one appearance of

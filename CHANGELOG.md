@@ -2,6 +2,31 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 1.3.2
+
+Gate recall tuning after v1.3.1.
+
+**Fixed — Gate recall without reopening transient false positives**
+
+- Added precise tool/language-use rules: `I use pnpm.`, `我用 pnpm。`,
+  `我常用 pnpm。`, `I'm using pnpm for this project.`, and language preferences
+  such as `我用中文回复。` fire, while `I use a loop here`, `我用这个函数修一下`,
+  `我常用这个函数`, and `我用了三小时` stay below the threshold.
+- Added project/team convention rules: `This project uses pnpm.`,
+  `这个项目用 pnpm。`, `我们的仓库依赖 TypeScript。`, and
+  `我们团队用 pnpm。` fire; time-spent phrases such as `这个项目用了三小时`
+  and `这个项目使用了一周` do not.
+- Expanded natural identity/profile statements: `我的名字是 Alice。`,
+  `I'm based in Berlin.`, `我是后端工程师。`.
+- Added durable future decisions such as `以后提交信息用中文。`.
+- Kept generic task keywords at low weight, kept standalone `禁止` removed, and
+  preserved the narrowed `请记住|请记下|请记得` handling.
+
+**Tests**
+
+- Expanded `tests/gate.test.ts` with natural durable facts and transient task
+  counterexamples.
+
 ## 1.3.1
 
 Follow-up fixes from the v1.3.0 review.
