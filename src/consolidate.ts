@@ -27,7 +27,7 @@ import type { MemoryRuntime } from './runtime.ts'
 import { resolveEffective } from './scope.ts'
 import { MemoryError, type MemoryTier } from './store.ts'
 import { runChildConsolidation, type ChildRegistry, type SubagentConsolidator } from './subagent.ts'
-import { wrapUntrusted } from './untrusted.ts'
+import { sanitizeUntrusted, wrapUntrusted } from './untrusted.ts'
 
 /** Hard cap on proposals applied from one run, so one bad run cannot rewrite a whole store. */
 export const MAX_ACTIONS_PER_RUN = 8
@@ -315,7 +315,11 @@ export async function applyActions(
               origin: 'consolidator',
               now,
             })
-            tierApplied.push(result.created ? `add ${tier} ${result.entry.id}` : `add ${tier} ${result.entry.id} (already present)`)
+            tierApplied.push(result.created
+              ? `add ${tier} ${result.entry.id}`
+              : result.restored
+                ? `restore ${tier} ${result.entry.id} (archived card reactivated)`
+                : `add ${tier} ${result.entry.id} (already present)`)
           } else if (action.op === 'update') {
             const entry = store.update({
               id: action.id,
@@ -368,8 +372,17 @@ export interface TurnCapture {
 /** Render a bounded transcript for the consolidator's single request. */
 export function renderTranscript(capture: TurnCapture): string {
   const parts: string[] = ['## User', ...capture.userTexts, '', '## Assistant', ...capture.assistantTexts]
-  const text = parts.join('\n').trim()
-  return text.length <= MAX_TRANSCRIPT_CHARS ? text : `${text.slice(0, MAX_TRANSCRIPT_CHARS)}\n…(truncated)`
+  const text = sanitizeUntrusted(parts.join('\n').trim())
+  const chars = [...text]
+  if (chars.length <= MAX_TRANSCRIPT_CHARS) return text
+  const marker = '\n…(truncated)…\n'
+  const markerLength = [...marker].length
+  const budget = Math.max(0, MAX_TRANSCRIPT_CHARS - markerLength)
+  const head = Math.ceil(budget * 0.7)
+  const tail = budget - head
+  const prefix = chars.slice(0, head).join('')
+  const suffix = tail > 0 ? chars.slice(chars.length - tail).join('') : ''
+  return sanitizeUntrusted(`${prefix}${marker}${suffix}`)
 }
 
 /** Everything the consolidator needs from the live runtime. */

@@ -55,9 +55,31 @@ test('a decision or convention fires', () => {
   }
 })
 
-test('a constraint or gotcha fires', () => {
-  for (const text of ['这个接口必须带 token', 'the catch is it only works offline']) {
+test('a durable constraint or gotcha fires, while ordinary task must/注意 does not', () => {
+  for (const text of ['以后这个接口必须带 token', 'the catch is it only works offline']) {
     assert.equal(decide(text).run, true, `expected the gate to fire on: ${text}`)
+  }
+  for (const text of [
+    '这个接口必须带 token',
+    '注意这里可能为空',
+    '我需要你帮我写个排序函数',
+    '把变量名改成 foo',
+    'Actually, can you show me the diff?',
+    'I want to know how closures work',
+    '普通技术讨论里提到必须和限制不一定值得长期保存',
+  ]) {
+    assert.equal(decide(text).run, false, `ordinary discussion must stay below the gate: ${text} (${describeDecision(decide(text))})`)
+  }
+})
+
+test('identity and tool-use statements fire, including the README examples', () => {
+  for (const text of [
+    'I use pnpm, not npm.',
+    'My name is Alice and I live in Berlin.',
+    '我叫小明，在上海工作',
+    '我用 pnpm 而不是 npm',
+  ]) {
+    assert.equal(decide(text).run, true, `expected the gate to fire on durable identity/tool fact: ${text}`)
   }
 })
 

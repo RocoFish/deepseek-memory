@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { MAX_ACTIONS_PER_RUN, applyActions, consolidateDirect, consolidateTurn, parseProposal, renderTranscript, validateAction } from '../src/consolidate.ts'
+import { MAX_ACTIONS_PER_RUN, MAX_TRANSCRIPT_CHARS, applyActions, consolidateDirect, consolidateTurn, parseProposal, renderTranscript, validateAction } from '../src/consolidate.ts'
 import { MemoryRuntime, STORE_FILE } from '../src/runtime.ts'
 import type { MemoryConfig } from '../src/config.ts'
 import { configFixture } from './fixtures.ts'
@@ -200,6 +200,16 @@ test('renderTranscript bounds the text handed to the model', () => {
   const huge = renderTranscript({ userTexts: ['x'.repeat(20000)], assistantTexts: [] })
   assert.ok(huge.length < 7000, `expected a bounded transcript, got ${huge.length}`)
   assert.match(huge, /truncated/)
+})
+
+test('renderTranscript truncates by code point and preserves both head and tail', () => {
+  const emoji = '😀'.repeat(8000)
+  const text = renderTranscript({ userTexts: [`HEAD_MARKER ${emoji} TAIL_MARKER`], assistantTexts: [] })
+  assert.ok([...text].length <= MAX_TRANSCRIPT_CHARS, `code-point bound exceeded: ${[...text].length}`)
+  assert.match(text, /HEAD_MARKER/)
+  assert.match(text, /TAIL_MARKER/)
+  assert.match(text, /truncated/)
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text), 'must never cut a surrogate pair')
 })
 
 test('fallback consolidation wraps both memory and transcript as untrusted data', async () => {

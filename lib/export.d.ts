@@ -1,5 +1,8 @@
 import type { ArbitrationView } from './arbitrate.ts';
 import type { MemoryEntry, MemoryScope } from './store.ts';
+import { type SecretReport as RedactionReport } from './secrets.ts';
+export { redactSecrets } from './secrets.ts';
+export type { SecretReport as RedactionReport } from './secrets.ts';
 /** Bumped when the export shape changes. */
 export declare const EXPORTER_VERSION = "1";
 /** Which scopes landed in the export, and which tiers supplied them. */
@@ -13,22 +16,6 @@ export interface ExportSelection {
     /** Whether personal-global cards are in this export (an explicit switch). */
     readonly includesPersonalGlobal: boolean;
 }
-/** Per-kind counts of masked secrets. */
-export type RedactionReport = readonly {
-    label: string;
-    count: number;
-}[];
-/**
- * Mask credential-shaped substrings in one text, counting per kind.
- *
- * Pure: the store is never touched, only the exported copy. An empty report
- * means nothing matched, which the manifest records explicitly — the absence
- * of redaction is itself a fact worth writing down.
- */
-export declare function redactSecrets(text: string): {
-    text: string;
-    report: RedactionReport;
-};
 /** SHA-256 hex of a buffer. */
 export declare function sha256Hex(data: Buffer): string;
 /** One file destined for a bundle. */

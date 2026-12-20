@@ -495,9 +495,9 @@ test('child writes carry consolidator provenance and its budget does not gate an
     assert.equal(childEntry.confidence, 'medium')
     assert.equal(childEntry.source, 'assistant')
     const mainEntry = entries.find(entry => entry.text === 'main fact')!
-    assert.equal(mainEntry.origin, 'user')
-    assert.equal(mainEntry.confidence, 'user-confirmed')
-    assert.equal(mainEntry.source, 'user')
+    assert.equal(mainEntry.origin, 'assistant')
+    assert.equal(mainEntry.confidence, 'high')
+    assert.equal(mainEntry.source, 'assistant')
   } finally { box.cleanup() }
 })
 

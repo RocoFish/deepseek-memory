@@ -123,8 +123,9 @@ export function renderMemory(tiers: readonly TierView[], budgetChars: number): R
       // Defense in depth at the render boundary: even an entry that reached the
       // store without write/load normalization cannot forge the wrapper tags.
       const text = sanitizeUntrusted(entry.text)
-      textOf.set(entry, text)
-      costOf.set(entry, codePointLength(`- ${text}`) + 1)
+      const line = `- ${text} (${entry.confidence}/${entry.origin}/${entry.source})`
+      textOf.set(entry, line)
+      costOf.set(entry, codePointLength(line) + 1)
     }
   }
   const used = new Map<MemoryTier, number>(candidates.map(item => [item.view.tier, 0]))
@@ -152,7 +153,7 @@ export function renderMemory(tiers: readonly TierView[], budgetChars: number): R
       lines.push(
         '<untrusted-data>',
         `### ${item.view.label}`,
-        ...chosen.map(entry => `- ${textOf.get(entry) ?? sanitizeUntrusted(entry.text)}`),
+        ...chosen.map(entry => textOf.get(entry) ?? `- ${sanitizeUntrusted(entry.text)} (${entry.confidence}/${entry.origin}/${entry.source})`),
         '</untrusted-data>',
         '',
       )

@@ -33,6 +33,9 @@ import { dirname, join, relative, resolve, sep } from 'node:path'
 import type { ArbitrationView } from './arbitrate.ts'
 import type { MemoryEntry, MemoryScope } from './store.ts'
 import { MemoryError, STORE_FORMAT } from './store.ts'
+import { redactSecrets, type SecretReport as RedactionReport } from './secrets.ts'
+export { redactSecrets } from './secrets.ts'
+export type { SecretReport as RedactionReport } from './secrets.ts'
 
 /** Bumped when the export shape changes. */
 export const EXPORTER_VERSION = '1'
@@ -44,44 +47,6 @@ export interface ExportSelection {
   readonly exclusions: readonly { reason: string; count: number }[]
   /** Whether personal-global cards are in this export (an explicit switch). */
   readonly includesPersonalGlobal: boolean
-}
-
-/** Per-kind counts of masked secrets. */
-export type RedactionReport = readonly { label: string; count: number }[]
-
-// Well-known credential shapes, kept conservative on purpose: a pattern that
-// ever fires on ordinary prose costs trust in every export after it.
-const SECRET_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
-  { label: 'github-token', pattern: /ghp_[A-Za-z0-9]{36}/g },
-  { label: 'github-fine-grained-token', pattern: /github_pat_[A-Za-z0-9_]{22,}/g },
-  { label: 'openai-style-key', pattern: /\bsk-[A-Za-z0-9_-]{20,}\b/g },
-  { label: 'aws-access-key', pattern: /\bAKIA[0-9A-Z]{16}\b/g },
-  { label: 'slack-token', pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
-  {
-    label: 'private-key-block',
-    pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-  },
-]
-
-/**
- * Mask credential-shaped substrings in one text, counting per kind.
- *
- * Pure: the store is never touched, only the exported copy. An empty report
- * means nothing matched, which the manifest records explicitly — the absence
- * of redaction is itself a fact worth writing down.
- */
-export function redactSecrets(text: string): { text: string; report: RedactionReport } {
-  let output = text
-  const report: { label: string; count: number }[] = []
-  for (const { label, pattern } of SECRET_PATTERNS) {
-    let count = 0
-    output = output.replace(pattern, () => {
-      count += 1
-      return `[REDACTED:${label}]`
-    })
-    if (count > 0) report.push({ label, count })
-  }
-  return { text: output, report }
 }
 
 /** SHA-256 hex of a buffer. */

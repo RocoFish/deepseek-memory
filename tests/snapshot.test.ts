@@ -22,6 +22,7 @@ import { applyRestore, diffRestore } from '../src/restore.ts'
 import { MemoryRuntime, PROJECT_MEMORY_DIR, STORE_FILE, USER_MEMORY_DIR } from '../src/runtime.ts'
 import { createSnapshot, listSnapshots, loadSnapshot, maybeAutoSnapshot, SNAPSHOT_DIR } from '../src/snapshot.ts'
 import type { MemoryConfig } from '../src/config.ts'
+import type { MemoryEntry } from '../src/store.ts'
 import { createMemoryTools } from '../src/tools.ts'
 import { configFixture } from './fixtures.ts'
 
@@ -162,12 +163,22 @@ test('a markdown bundle verifies, and a deleted card file is a located failure',
 test('credential-shaped strings are masked in exports and counted in the manifest', async () => {
   const box = sandbox()
   try {
-    const leaked = box.runtime.store('user').add({
+    const leakedEntry: MemoryEntry = {
+      id: 'leak0001',
+      scope: 'personal-global',
+      subject: 'preference',
+      key: 'deploy-key',
       text: 'the deploy key is ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789 in prod',
+      status: 'active',
+      confidence: 'user-confirmed',
+      source: 'user',
+      supersedes: [],
+      tags: [],
+      createdAt: 1,
+      updatedAt: 1,
       origin: 'user',
-      now: 1,
-    })
-    assert.equal(leaked.created, true)
+    }
+    const leaked = { entry: leakedEntry }
     const redacted = redactSecrets(leaked.entry.text)
     assert.ok(!redacted.text.includes('ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789'), 'the raw token must not survive into the export')
     assert.ok(redacted.text.includes('[REDACTED:github-token]'))
@@ -566,7 +577,7 @@ test('memory_arbitrate confirm-import moves an imported card across tiers', asyn
 test('no-argument memory tools accept an omitted argument object', async () => {
   const box = sandbox()
   try {
-    await addEntry(box.runtime, 'project', { text: 'uses node:test', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
+    await addEntry(box.runtime, 'user', { text: 'uses node:test', origin: 'user', now: 1, subject: 'deepseek-memory', key: 'test-runner' })
     const conflicts = String(await tool(box.runtime, 'memory_conflicts').execute(undefined, undefined))
     assert.match(conflicts, /deepseek-memory \/ test-runner/)
     const list = String(await tool(box.runtime, 'memory_list').execute(undefined, undefined))
