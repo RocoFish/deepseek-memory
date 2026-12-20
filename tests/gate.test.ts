@@ -88,11 +88,41 @@ test('identity and tool-use statements fire, including the README examples', () 
   }
 })
 
+test('natural personal facts, tool use, and project conventions fire', () => {
+  for (const text of [
+    'I use pnpm.',
+    '我用 pnpm。',
+    '我用 TypeScript 写项目。',
+    '我用中文回复。',
+    'This project uses pnpm.',
+    '这个项目用 pnpm。',
+    '我们的仓库依赖 TypeScript。',
+    '以后提交信息用中文。',
+    '我的名字是 Alice。',
+    "I'm based in Berlin.",
+    '我是后端工程师。',
+    '我一般用 pnpm。',
+    '我常用 pnpm。',
+    '我们团队用 pnpm。',
+    "I'm using pnpm for this project.",
+  ]) {
+    assert.equal(decide(text).run, true, `expected the gate to fire on natural durable fact: ${text} (${describeDecision(decide(text))})`)
+  }
+})
+
 test('transient tool talk and transactional 请记/禁止 do not trigger consolidation', () => {
   for (const text of [
     '我用这个函数修一下',
+    '我常用这个函数',
     '我用了三小时',
+    '我用一个循环处理数组',
     'I use a loop here',
+    'I use the function below',
+    'I use it here',
+    "I'm using a loop here",
+    '我们团队用了三天',
+    '这个项目用了三小时',
+    '这个项目使用了一周',
     '请记录一下日志',
     '讨论 lint 规则时，禁止裸 any 只是这条规则的一部分',
   ]) {

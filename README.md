@@ -154,8 +154,8 @@ coerced, so a quoted value cannot accidentally enable a tier.
 Paying a model call after every turn is wasteful, because most turns contain
 nothing durable. The gate is a local, deterministic scan for the situations that
 actually change long-term memory: an explicit request to remember, a correction, a
-standing preference, an identity or tool-use fact, a decision, or a durable
-constraint. It is biased toward
+standing preference, an identity/profile or tool/language-use fact, a project
+convention, a durable decision, or a standing constraint. It is biased toward
 **under**-triggering on purpose — a missed consolidation is repaired by the next
 related turn, whereas an eager consolidator eventually starts inventing memories.
 Set `consolidation: always` if you want the faithful behaviour instead.
