@@ -34,12 +34,12 @@ import type { PromptSectionOrderName } from '@deepseek-ai/dsh-system-prompt';
 import type { ToolDefinition as SdkToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { ObjectJsonSchema, ToolDefinition } from './define.ts';
 import type { createMemoryUserMessage } from './message.ts';
-import type { SubagentConsolidator, SubagentRunLike, SubagentStartLike } from './subagent.ts';
+import type { SubagentConsolidator, SubagentRunLike } from './subagent.ts';
 type Assert<T extends true> = T;
 export type _ServiceRecognized = Assert<'startActivation' extends keyof SubagentRuntime ? true : never>;
 export type _ServiceFitsConsolidator = Assert<SubagentRuntime extends SubagentConsolidator ? true : never>;
 export type _CtxHasSubagents = Assert<Context['subagents'] extends SubagentRuntime ? true : never>;
-export type _ParentIsAgent = Assert<SubagentStartLike['parent'] extends Agent ? true : never>;
+export type _ParentIsAgent = Assert<SubagentActivationSpec['parent'] extends Agent ? true : never>;
 type BuiltActivationRequest = {
     readonly provider: string;
     readonly label: string;

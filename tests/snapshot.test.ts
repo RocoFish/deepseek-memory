@@ -605,8 +605,8 @@ test('a symlinked default export directory cannot redirect writes outside the ti
   try {
     await addEntry(box.runtime, 'project', { text: 'the build uses tsc', origin: 'user', now: 1 })
     const memoryDir = join(box.home, USER_MEMORY_DIR)
-    mkdirSync(memoryDir, { recursive: true })
-    symlinkSync(outside, join(memoryDir, 'exports'), process.platform === 'win32' ? 'junction' : 'dir')
+    mkdirSync(join(memoryDir, SNAPSHOT_DIR), { recursive: true })
+    symlinkSync(outside, join(memoryDir, SNAPSHOT_DIR, 'exports'), process.platform === 'win32' ? 'junction' : 'dir')
     await assert.rejects(
       () => tool(box.runtime, 'memory_export').execute({ format: 'markdown' }, undefined),
       /export root|real directory/,
@@ -693,7 +693,7 @@ test('memory_export refuses destinations outside its root and never overwrites e
     }
 
     // A non-empty directory inside the export root is refused rather than mixed into.
-    const exportRoot = join(box.home, USER_MEMORY_DIR, 'exports')
+    const exportRoot = join(box.home, USER_MEMORY_DIR, SNAPSHOT_DIR, 'exports')
     mkdirSync(exportRoot, { recursive: true })
     const occupied = join(exportRoot, 'occupied')
     mkdirSync(occupied, { recursive: true })
@@ -711,7 +711,7 @@ test('memory_export refuses a symlink planted inside the destination', { skip: p
   const outside = mkdtempSync(join(tmpdir(), 'memory-symlink-target-'))
   try {
     await addEntry(box.runtime, 'project', { text: 'the build uses tsc', origin: 'user', now: 1 })
-    const exportRoot = join(box.home, USER_MEMORY_DIR, 'exports')
+    const exportRoot = join(box.home, USER_MEMORY_DIR, SNAPSHOT_DIR, 'exports')
     const dest = join(exportRoot, 'planted')
     mkdirSync(dest, { recursive: true })
     const target = join(outside, 'pwned.txt')
@@ -732,7 +732,7 @@ test('verifyExport rejects manifest paths that traverse outside the export direc
   const box = sandbox()
   try {
     await addEntry(box.runtime, 'project', { text: 'the build uses tsc', origin: 'user', now: 1 })
-    const base = join(box.home, USER_MEMORY_DIR, 'exports')
+    const base = join(box.home, USER_MEMORY_DIR, SNAPSHOT_DIR, 'exports')
     const dest = join(base, 'bundle')
     const bundle = assembleBundle({
       createdAt: 3000,
@@ -861,7 +861,7 @@ test('verifyExport rejects a symlinked destination, byte mismatches, corrupt man
   const outside = mkdtempSync(join(tmpdir(), 'memory-verify-link-'))
   try {
     await addEntry(box.runtime, 'project', { text: 'the build uses tsc', origin: 'user', now: 1 })
-    const base = join(box.home, USER_MEMORY_DIR, 'exports')
+    const base = join(box.home, USER_MEMORY_DIR, SNAPSHOT_DIR, 'exports')
     const dest = join(base, 'bundle')
     const entries = box.runtime.store('project').entries()
     const bundle = assembleBundle({

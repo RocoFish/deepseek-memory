@@ -21,8 +21,9 @@ import { buildArbitrationView, competingCards } from './arbitrate.ts'
 import { assembleBundle, assertExportTarget, verifyExport, writeBundle } from './export.ts'
 import type { RestoreSelection } from './restore.ts'
 import { applyRestore, diffRestore } from './restore.ts'
+import { importExportDirectory } from './import.ts'
 import { findScopeViolations } from './scope.ts'
-import { createSnapshot, listSnapshots, loadSnapshot, readCurrentStores, snapshotBaseDir } from './snapshot.ts'
+import { createSnapshot, listSnapshots, loadSnapshot, pruneExports, readCurrentStores, snapshotExportsRoot } from './snapshot.ts'
 import type { MemoryEntry, MemoryScope, MemoryTier } from './store.ts'
 import { MemoryError, TIER_SCOPES, codePointLength, entryId, normalizeEntryText } from './store.ts'
 import { isAbsolutePathForPlatform } from './path-guard.ts'
@@ -286,7 +287,7 @@ function resolveExportDest(
   now: number,
   requireEmpty: boolean,
 ): { root: string; target: string } {
-  const root = resolve(join(snapshotBaseDir(runtime, projectDir), 'exports'))
+  const root = resolve(snapshotExportsRoot(runtime, projectDir))
   if (typeof dest !== 'string' || dest.trim() === '') {
     if (!requireEmpty) {
       throw new MemoryError('verify needs "dest": the export directory to check.', 'MEMORY_EXPORT_NO_DEST')
@@ -334,6 +335,9 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         const { result, liveCount } = outcome.result
         if (result.restored) {
           return `Restored ${result.entry.id} in ${tier} memory (${liveCount} live entries used).`
+        }
+        if (result.updated) {
+          return `Already remembered as ${result.entry.id} in ${tier} memory; updated registration to subject "${result.entry.subject}" and key "${result.entry.key}".`
         }
         if (!result.created) {
           return `Already remembered as ${result.entry.id} in ${tier} memory; nothing changed.`
@@ -386,6 +390,7 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
       async execute(args, exec) {
         const agentId = toolAgentId(exec)
         const projectDir = toolProjectDir(exec)
+        runtime.confirmDestructive(agentId, [args.id])
         runtime.gateMutation(agentId)
         const tier = resolveTier(runtime, args.tier ?? 'auto', projectDir)
         const removed = await runtime.commitMutation(tier, projectDir, store => store.remove(args.id, Date.now()))
@@ -460,7 +465,10 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
             const hidden = row.nonInjectableLive > 0
               ? `, ${row.nonInjectableLive} live card(s) outside the current injection scope (scope violation or unmatched personal-topic) still count toward maxEntries`
               : ''
-            return `${row.tier}: ${row.entries} entries (${row.liveEntries} live), revision ${row.revision}, ${row.readable ? 'readable' : 'UNREADABLE'}${overflow}${hidden} at ${row.file}`
+            const omitted = row.budgetOmitted > 0
+              ? `, ${row.budgetOmitted} card(s) omitted by the injectChars budget`
+              : ''
+            return `${row.tier}: ${row.entries} entries (${row.liveEntries} live), revision ${row.revision}, ${row.readable ? 'readable' : 'UNREADABLE'}${overflow}${hidden}${omitted} at ${row.file}`
           })
         // Surface scope violations without acting on them: a personal card in
         // the project store or a project card in the user store is flagged for
@@ -538,6 +546,7 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         if (ids.length === 0) {
           throw new MemoryError('memory_arbitrate needs at least one card id.', 'MEMORY_ENTRY_NOT_FOUND')
         }
+        runtime.confirmDestructive(toolAgentId(exec), ids)
         // Arbitration decides from what is on disk, not from a cache a hand edit
         // may have invalidated: the runtime store cache is refreshed before any
         // card is resolved, so the ruling — and the conflict-detection in
@@ -557,24 +566,37 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
           snapshotId = snapshot()
           const now = Date.now()
           const tiers = [...new Set([winner.tier, ...competitors.map(({ tier }) => tier)])]
-          for (const tier of tiers) {
-            await runtime.commitMutation(tier, projectDir, (store) => {
-              if (tier === winner.tier) {
-                store.adjudicate({
-                  id: winner.entry.id,
-                  status: 'active',
-                  confidence: 'user-confirmed',
-                  source: 'user',
-                  supersedes: [...new Set([...winner.entry.supersedes, ...competitors.map(({ entry }) => entry.id)])],
-                  origin: 'user',
-                  now,
-                })
-              }
-              for (const competitor of competitors) {
-                if (competitor.tier !== tier) continue
-                store.adjudicate({ id: competitor.entry.id, status: 'superseded', origin: 'user', now })
-              }
-            })
+          const committedTiers: MemoryTier[] = []
+          try {
+            for (const tier of tiers) {
+              await runtime.commitMutation(tier, projectDir, (store) => {
+                if (tier === winner.tier) {
+                  store.adjudicate({
+                    id: winner.entry.id,
+                    status: 'active',
+                    confidence: 'user-confirmed',
+                    source: 'user',
+                    supersedes: [...new Set([...winner.entry.supersedes, ...competitors.map(({ entry }) => entry.id)])],
+                    origin: 'user',
+                    now,
+                  })
+                }
+                for (const competitor of competitors) {
+                  if (competitor.tier !== tier) continue
+                  store.adjudicate({ id: competitor.entry.id, status: 'superseded', origin: 'user', now })
+                }
+              })
+              committedTiers.push(tier)
+            }
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error)
+            if (committedTiers.length > 0) {
+              throw new MemoryError(
+                `adopt partially completed: committed tier(s) ${committedTiers.join(', ')} before failing on ${tiers[committedTiers.length] ?? 'a later tier'} (${detail}). Use pre-operation snapshot ${snapshotId} to restore if needed.`,
+                'MEMORY_STORE_CONFLICT',
+              )
+            }
+            throw error
           }
           return `Adopted ${winner.entry.id} as the in-force value. Demoted to superseded: ${competitors.map(({ entry }) => entry.id).join(', ') || 'none'}. Pre-operation snapshot: ${snapshotId}.`
         }
@@ -808,10 +830,32 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         }
         const tokens = boundedStrings(args.apply, MAX_RESTORE_SELECTIONS, 300, 'apply')
         const selections = tokens.map(parseRestoreToken)
+        runtime.confirmDestructive(toolAgentId(exec), [...new Set(selections.map(selection => selection.id))])
         const result = await applyRestore(runtime, snapshot, selections, Date.now(), projectDir)
         const parts = result.touched.map(touched =>
           `${touched.tier}: ${touched.added} added, ${touched.removed} removed, ${touched.modified} modified`)
         return `Restore applied from ${snapshot.id}. Pre-restore backup: ${result.preRestoreId}. ${parts.join('; ')}.`
+      },
+    }),
+
+    defineTool({
+      name: 'memory_import',
+      description:
+        'Import cards from a verified export directory inside the export root into the imported staging scope. Imported cards never enter prompts until confirmed with memory_arbitrate confirm-import. Existing cards are never overwritten.',
+      parameters: {
+        source: { type: 'string', required: true, description: 'Export directory inside the export root, e.g. the directory reported by memory_export.' },
+      },
+      output: textOutput(),
+      async execute(args, exec) {
+        const projectDir = toolProjectDir(exec)
+        const result = await importExportDirectory(runtime, args.source, projectDir, Date.now())
+        const parts = [`Imported ${result.imported.length} card(s) into the imported staging scope from ${result.dir}.`]
+        if (result.skipped.length > 0) parts.push(`Skipped ${result.skipped.length} existing/duplicate card(s): ${result.skipped.join(', ')}.`)
+        if (result.imported.length > 0) {
+          parts.push(`Imported ids: ${result.imported.join(', ')}.`)
+          parts.push('Use memory_conflicts to inspect them and memory_arbitrate confirm-import to activate a card after the user confirms its id.')
+        }
+        return parts.join('\n')
       },
     }),
 
@@ -869,6 +913,7 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         })
         const base = resolveExportDest(args.dest, runtime, projectDir, now, true)
         const written = writeBundle(base.target, bundle, args.format === 'zip', now, { root: base.root })
+        if (typeof args.dest !== 'string' || args.dest.trim() === '') pruneExports(runtime, projectDir)
         const redaction = bundle.redaction.length === 0
           ? 'no credential-shaped strings found'
           : bundle.redaction.map(item => `${item.label} x${item.count}`).join(', ')

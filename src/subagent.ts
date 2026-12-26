@@ -27,13 +27,45 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SubagentActivationSpec } from '@deepseek-ai/dsh-subagent'
-import type { ToolRestriction } from '@deepseek-ai/dsh-tools'
 import type { ObjectJsonSchema } from './define.ts'
 import { assertObjectJsonSchema } from './define.ts'
 import type { MemoryRuntime } from './runtime.ts'
 import { resolveEffective } from './scope.ts'
 import type { MemoryTier } from './store.ts'
-import { wrapUntrusted } from './untrusted.ts'
+import { redactForModel, wrapUntrusted } from './untrusted.ts'
+
+/** A child that cannot be narrowed or started on this host; safe to fall back. */
+export class ChildUnavailableError extends Error {
+  override readonly name = 'ChildUnavailableError'
+  readonly code = 'MEMORY_CHILD_UNAVAILABLE'
+  constructor(message: string) {
+    super(`MEMORY_CHILD_UNAVAILABLE: ${message}`)
+  }
+}
+
+/** A start attempt failed before a child was published. */
+export class ChildStartError extends Error {
+  override readonly name = 'ChildStartError'
+  readonly code = 'MEMORY_CHILD_START'
+  readonly unavailable: boolean
+  constructor(message: string, unavailable = false) {
+    super(message)
+    this.unavailable = unavailable
+  }
+}
+
+/** A published child failed during its run, possibly after writing memory. */
+export class ChildRunError extends Error {
+  override readonly name = 'ChildRunError'
+  readonly code = 'MEMORY_CHILD_RUN'
+  readonly revisionBefore: number
+  readonly revisionAfter: number
+  constructor(message: string, revisionBefore: number, revisionAfter: number) {
+    super(message)
+    this.revisionBefore = revisionBefore
+    this.revisionAfter = revisionAfter
+  }
+}
 
 /** Names of the tools this plugin registers. The child is filtered to exactly these. */
 export const MEMORY_TOOL_NAMES = [
@@ -71,13 +103,6 @@ export interface SubagentConsolidator {
   startActivation?(spec: SubagentActivationSpec): Promise<SubagentRunLike>
   /** Optional provider lookup, used to reject non-local providers before a start attempt. */
   getProvider?(name: string): { readonly continuable?: boolean } | undefined
-  /**
-   * Legacy DSH 0.2 entry point with per-request narrowing knobs.
-   * @param name - the registered provider name.
-   * @param request - label, prompt, parent, signal, and the optional narrowing knobs.
-   * @returns the published run, whose result settles when the child finishes.
-   */
-  start?(name: string, request: SubagentStartLike): Promise<SubagentRunLike>
 }
 
 /**
@@ -90,16 +115,14 @@ export interface SubagentConsolidator {
  * safe by construction.
  */
 export function canNarrowChildren(subagents: SubagentConsolidator | undefined, providerName?: string): boolean {
-  if (typeof subagents?.startActivation === 'function') {
-    // Reserved child ids require a local (continuable) backend. When the host
-    // exposes provider lookup, reject an external/missing provider up front
-    // instead of failing once on every turn and falling back.
-    if (typeof subagents.getProvider === 'function' && providerName !== undefined) {
-      return subagents.getProvider(providerName)?.continuable === true
-    }
-    return true
+  if (typeof subagents?.startActivation !== 'function') return false
+  // Reserved child ids require a local (continuable) backend. When the host
+  // exposes provider lookup, reject an external/missing provider up front
+  // instead of failing once on every turn and falling back.
+  if (typeof subagents.getProvider === 'function' && providerName !== undefined) {
+    return subagents.getProvider(providerName)?.continuable === true
   }
-  return typeof subagents?.start === 'function'
+  return true
 }
 
 /** The child-id reservation the plugin's `agent/created` listener uses to find its own child. */
@@ -110,6 +133,8 @@ export interface ChildReservation {
   markNarrowed(): void
   /** Whether narrowing was actually applied before the child was published. */
   isNarrowed(): boolean
+  /** Mark cancelled so a late `agent/created` rejects instead of publishing. */
+  cancel(): void
   /** Forget the reservation once the start attempt has settled. */
   release(): void
 }
@@ -144,14 +169,14 @@ export function narrowConsolidatorChild(agent: unknown): void {
   const ctx = (agent as { ctx?: unknown }).ctx
   const tools = childService<{ restrict?: (filter: { allow: readonly string[] }) => unknown }>(ctx, 'tools')
   if (tools === undefined || typeof tools.restrict !== 'function') {
-    throw new Error('the consolidation child exposes no tools.restrict(); refusing to run it un-narrowed')
+    throw new ChildUnavailableError('the consolidation child exposes no tools.restrict(); refusing to run it un-narrowed')
   }
   const systemPrompt = childService<{
     section?: (definition: { name: string; order: number; text: string; interpolate?: boolean }) => unknown
     getSectionOrder?: (name: string) => number
   }>(ctx, 'systemPrompt')
   if (systemPrompt === undefined || typeof systemPrompt.section !== 'function') {
-    throw new Error('the consolidation child exposes no systemPrompt.section(); refusing to run it without the consolidator persona')
+    throw new ChildUnavailableError('the consolidation child exposes no systemPrompt.section(); refusing to run it without the consolidator persona')
   }
   const order = typeof systemPrompt.getSectionOrder === 'function'
     ? systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX')
@@ -175,23 +200,6 @@ function childService<T>(ctx: unknown, name: string): T | undefined {
     if (value !== undefined && value !== null) return value as T
   } catch { /* service absent or blocked without inject */ }
   return undefined
-}
-
-/** The request fields this plugin sets. Mirrors `SubagentStartRequest`. */
-export interface SubagentStartLike {
-  readonly label?: string
-  /**
-   * Mutable array, matching `SubagentStartRequest.prompt` exactly. Declaring it
-   * `readonly` reads better but makes this interface *narrower* in the wrong
-   * direction: a function accepting the real request would then not accept this
-   * one, and the conformance check in `typecheck.ts` fails.
-   */
-  readonly prompt: ContentBlock[]
-  readonly parent: Agent
-  readonly signal: AbortSignal
-  readonly toolFilter?: ToolRestriction
-  readonly persona?: string
-  readonly outputSchema?: ObjectJsonSchema
 }
 
 /** The run handle this plugin uses. Mirrors `SubagentRun`. */
@@ -312,7 +320,7 @@ function renderStore(runtime: MemoryRuntime, projectDir?: string | null): string
     const entries = store.entries().filter(entry => effective.has(entry.id))
     parts.push(`### ${tier} (${entries.length} entries)`)
     if (entries.length === 0) parts.push('(empty)')
-    else for (const entry of entries) parts.push(`${entry.id}: ${entry.text}`)
+    else for (const entry of entries) parts.push(`${entry.id}: ${redactForModel(entry.text)}`)
     parts.push('')
   }
   return parts.join('\n').trimEnd() || '(no tier enabled)'
@@ -424,73 +432,97 @@ export async function runChildConsolidation(
   const entriesBefore = totalEntries(deps.runtime, projectDir)
 
   const startActivation = deps.subagents.startActivation
-  const legacyStart = deps.subagents.start
-  if (typeof startActivation !== 'function' && typeof legacyStart !== 'function') {
-    throw new Error('this DSH build exposes neither startActivation() nor start(); it cannot start a narrowed child')
+  if (typeof startActivation !== 'function') {
+    throw new ChildUnavailableError('this DSH build exposes no startActivation(); a 0.3.x child cannot be started')
   }
-  if (typeof startActivation === 'function' && input.registry === undefined) {
-    throw new Error('the DSH 0.3 child cannot be narrowed without a child-id registry; refusing to start an un-narrowed child')
+  if (input.registry === undefined) {
+    throw new ChildUnavailableError('the DSH 0.3 child cannot be narrowed without a child-id registry; refusing to start an un-narrowed child')
   }
 
   // Gate every mutating memory-tool call the child makes, so an injected turn
-  // cannot drive an unbounded rewrite of the store through the tool loop. The
-  // 0.3 path arms a budget scoped to the reserved child agent id; the legacy
-  // path uses the unscoped slot because it exposes no child id to the caller.
-  let budgetScope: string | undefined
-  let reservation: ChildReservation | undefined
-  if (typeof startActivation === 'function') {
-    // Reserve the child id before arming/starting: the agent/created hook uses
-    // this exact id to identify and narrow the child, and the budget is scoped
-    // to the same id so concurrent sessions cannot consume each other's cap.
-    reservation = input.registry!.reserve()
-    budgetScope = reservation.id
-    deps.runtime.armMutationBudget(input.maxMutations, budgetScope)
-  } else {
-    deps.runtime.armMutationBudget(input.maxMutations)
-  }
+  // cannot drive an unbounded rewrite of the store through the tool loop.
+  const reservation = input.registry.reserve()
+  const budgetScope = reservation.id
+  deps.runtime.armMutationBudget(input.maxMutations, budgetScope)
+  const deadline = input.timeoutMs === undefined ? undefined : Date.now() + input.timeoutMs
 
   let run: SubagentRunLike
   try {
-    if (typeof startActivation === 'function') {
-      const request: SubagentActivationSpec = {
-        provider: deps.provider,
-        label: 'memory consolidation',
-        childId: reservation!.id as SubagentActivationSpec['childId'],
-        prompt: renderPrompt(input.transcript, renderStore(deps.runtime, projectDir)),
-        parent: input.parent,
-        signal: input.signal,
-        // Caller delivery: the result returns to this plugin without a
-        // completion notice being injected into the user's conversation.
-        delivery: 'caller',
-        outputSchema: CONSOLIDATION_OUTPUT_SCHEMA,
-      }
-      const started = await startActivation.call(deps.subagents, request)
-      if (!reservation!.isNarrowed()) {
-        try { await started.dispose() } catch { /* already releasing */ }
-        throw new Error('the consolidation child was published without the memory-only tool restriction; refusing to run an un-narrowed child')
-      }
-      run = started
-    } else {
-      // Legacy DSH 0.2 path: narrowing travels on the request itself.
-      run = await legacyStart!.call(deps.subagents, deps.provider, {
-        label: 'memory consolidation',
-        prompt: renderPrompt(input.transcript, renderStore(deps.runtime, projectDir)),
-        parent: input.parent,
-        signal: input.signal,
-        // The whole point of using a child: it can reach nothing but memory.
-        toolFilter: { allow: [...MEMORY_TOOL_NAMES] },
-        persona: CONSOLIDATOR_PERSONA,
-        outputSchema: CONSOLIDATION_OUTPUT_SCHEMA,
-      })
+    const startController = new AbortController()
+    const onAbort = (): void => startController.abort()
+    for (const signal of [input.signal, input.lifetimeSignal]) {
+      if (signal === undefined) continue
+      if (signal.aborted) startController.abort()
+      else signal.addEventListener('abort', onAbort, { once: true })
     }
+    const request: SubagentActivationSpec = {
+      provider: deps.provider,
+      label: 'memory consolidation',
+      childId: reservation.id as SubagentActivationSpec['childId'],
+      prompt: renderPrompt(input.transcript, renderStore(deps.runtime, projectDir)),
+      parent: input.parent,
+      signal: startController.signal,
+      // Caller delivery: the result returns to this plugin without a
+      // completion notice being injected into the user's conversation.
+      delivery: 'caller',
+      outputSchema: CONSOLIDATION_OUTPUT_SCHEMA,
+    }
+    const startPromise = startActivation.call(deps.subagents, request)
+    const startTimeout = deadline === undefined ? input.timeoutMs : Math.max(0, deadline - Date.now())
+    let started: SubagentRunLike
+    try {
+      started = deadline === undefined
+        ? await startPromise
+        : await awaitChildResult(startPromise, startTimeout, [input.signal, input.lifetimeSignal])
+    } catch (error) {
+      reservation.cancel()
+      startController.abort()
+      const detail = error instanceof Error ? error.message : String(error)
+      if (error instanceof ChildUnavailableError || detail.includes('MEMORY_CHILD_UNAVAILABLE')) {
+        reservation.release()
+        throw error
+      }
+      const cancelled = input.signal.aborted || input.lifetimeSignal?.aborted === true
+        || detail.includes('timed out') || detail.includes('cancelled')
+      if (cancelled) {
+        // Keep the cancelled reservation until the late promise settles so a
+        // host that creates the child after the timeout is rejected, not run.
+        startPromise.then(
+          late => { try { void late.dispose() } catch { /* best effort */ } reservation.release() },
+          () => reservation.release(),
+        )
+        throw new ChildStartError(`consolidation child start timed out or was cancelled: ${detail}`)
+      }
+      reservation.release()
+      const unavailable = /not registered|UNSUPPORTED_CAPABILITY|reserved child ids|cannot be narrowed/i.test(detail)
+      throw new ChildStartError(`consolidation child failed to start: ${detail}`, unavailable)
+    } finally {
+      for (const signal of [input.signal, input.lifetimeSignal]) {
+        if (signal !== undefined) signal.removeEventListener('abort', onAbort)
+      }
+    }
+    if (!reservation.isNarrowed()) {
+      try { await started.dispose() } catch { /* already releasing */ }
+      reservation.cancel()
+      reservation.release()
+      throw new ChildUnavailableError('the consolidation child was published without the memory-only tool restriction; refusing to run an un-narrowed child')
+    }
+    run = started
   } catch (error) {
     deps.runtime.disarmMutationBudget(budgetScope)
-    reservation?.release()
     throw error
   }
 
   try {
-    const result = await awaitChildResult(run.result, input.timeoutMs, [input.signal, input.lifetimeSignal])
+    const remaining = deadline === undefined ? input.timeoutMs : Math.max(0, deadline - Date.now())
+    let result: Awaited<SubagentRunLike['result']>
+    try {
+      result = await awaitChildResult(run.result, remaining, [input.signal, input.lifetimeSignal])
+    } catch (error) {
+      const revisionAfter = deps.runtime.enabledTiers(projectDir)
+        .reduce((sum, tier) => sum + deps.runtime.store(tier, projectDir).revision, 0)
+      throw new ChildRunError(error instanceof Error ? error.message : String(error), revisionBefore, revisionAfter)
+    }
     // Read the SAME store objects the child wrote through: its tool calls mutated
     // this runtime in-process, so the cache is already authoritative. Calling
     // `refresh()` here would be actively wrong — it drops every clean store and
@@ -530,7 +562,7 @@ export async function runChildConsolidation(
     } catch (error) {
       deps.warn(`consolidator disposal failed: ${error instanceof Error ? error.message : String(error)}`)
     }
-    reservation?.release()
+    reservation.release()
   }
 }
 

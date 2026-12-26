@@ -36,6 +36,11 @@ export interface MemoryConfig {
     /** Keep the previous revision of each store in `history/`. */
     readonly keepHistory: boolean;
     /**
+     * Require destructive memory operations to be confirmed by the current
+     * user's message (the target card id must appear in that message).
+     */
+    readonly requireConfirmation: boolean;
+    /**
      * Which registered **subagent provider** the consolidator child is started on.
      * This is a provider *name*, not a model route — they are different namespaces
      * and conflating them silently breaks deployments that register their own.

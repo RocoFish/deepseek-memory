@@ -29,6 +29,7 @@
 import type { MemoryRuntime } from './runtime.ts'
 import type { MemoryTier, MemoryEntry, StoreFile } from './store.ts'
 import { MemoryError } from './store.ts'
+import { containsSecret } from './secrets.ts'
 import type { SnapshotFile } from './snapshot.ts'
 import { createSnapshot } from './snapshot.ts'
 
@@ -143,19 +144,25 @@ export async function applyRestore(
       'MEMORY_RESTORE_NO_SELECTION',
     )
   }
+  const enabled = new Set(runtime.enabledTiers(projectDir))
+  for (const selection of selections) {
+    if (!enabled.has(selection.tier)) {
+      throw new MemoryError(
+        `the ${selection.tier} memory tier is disabled in this deployment. Enabled tiers: ${[...enabled].join(', ') || 'none'}.`,
+        'MEMORY_TIER_DISABLED',
+      )
+    }
+  }
   const byTier = new Map<MemoryTier, RestoreSelection[]>()
   for (const selection of selections) {
     const bucket = byTier.get(selection.tier)
     if (bucket === undefined) byTier.set(selection.tier, [selection])
     else bucket.push(selection)
   }
-  // Backup first, then reload the runtime so the validation below works from
-  // the on-disk truth the pre-restore snapshot captured.
-  const backup = createSnapshot(runtime, 'pre-restore', `restore:${snapshot.id}`, now, projectDir)
-  runtime.refresh(projectDir)
 
-  // Validate every selection before mutating any store, so a bad token or an
-  // over-limit result cannot leave earlier selections half-applied.
+  // Validate every selection before backing up or mutating any store, so a bad
+  // token, secret-shaped card, or over-limit result cannot leave earlier
+  // selections half-applied.
   const snapshotEntriesByTier = new Map<MemoryTier, Map<string, MemoryEntry>>()
   for (const tier of byTier.keys()) {
     snapshotEntriesByTier.set(tier, new Map((snapshot.tiers[tier]?.entries ?? []).map(entry => [entry.id, entry])))
@@ -173,7 +180,7 @@ export async function applyRestore(
             'MEMORY_ENTRY_NOT_FOUND',
           )
         }
-        if (current.status === 'active' || current.status === 'disputed') liveCount -= 1
+        if (current.scope !== 'imported' && (current.status === 'active' || current.status === 'disputed')) liveCount -= 1
         continue
       }
       const entry = snapshotEntriesByTier.get(tier)?.get(selection.id)
@@ -183,8 +190,14 @@ export async function applyRestore(
           'MEMORY_RESTORE_NOT_IN_SNAPSHOT',
         )
       }
-      if (current !== undefined && (current.status === 'active' || current.status === 'disputed')) liveCount -= 1
-      if (entry.status === 'active' || entry.status === 'disputed') liveCount += 1
+      if (containsSecret(entry.text)) {
+        throw new MemoryError(
+          'restoring this card would write credential-shaped text into memory; refusing to restore it.',
+          'MEMORY_SECRET_DETECTED',
+        )
+      }
+      if (current !== undefined && current.scope !== 'imported' && (current.status === 'active' || current.status === 'disputed')) liveCount -= 1
+      if (entry.scope !== 'imported' && (entry.status === 'active' || entry.status === 'disputed')) liveCount += 1
     }
     if (liveCount > maxEntries) {
       throw new MemoryError(
@@ -193,6 +206,12 @@ export async function applyRestore(
       )
     }
   }
+
+  // Backup after validation, then reload the runtime so commits work from the
+  // on-disk truth the pre-restore snapshot captured. An empty library is a valid
+  // recovery target, so the backup records an empty snapshot rather than failing.
+  const backup = createSnapshot(runtime, 'pre-restore', `restore:${snapshot.id}`, now, projectDir, { allowEmpty: true })
+  runtime.refresh(projectDir)
 
   const touched: { tier: MemoryTier; added: number; removed: number; modified: number }[] = []
   for (const [tier, tierSelections] of byTier) {
@@ -208,7 +227,14 @@ export async function applyRestore(
           continue
         }
         const entry = snapshotEntries.get(selection.id)!
-        store.upsertRestored(entry)
+        // Restore is recovery, not an implicit trust upgrade: never recreate a
+        // forged user-confirmed card from a snapshot file.
+        store.upsertRestored({
+          ...entry,
+          confidence: entry.confidence === 'user-confirmed' ? 'high' : entry.confidence,
+          source: 'import',
+          origin: 'import',
+        })
         if (selection.direction === 'add') added += 1
         else modified += 1
       }

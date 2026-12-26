@@ -2,6 +2,57 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 1.4.0
+
+Security and reliability follow-up from the v1.3.2 review, targeting DSH 0.3.x.
+
+**Security boundaries**
+
+- Restore now refuses selections targeting disabled tiers (`MEMORY_TIER_DISABLED`),
+  validates every selected entry (including secrets) before committing any tier,
+  supports restoring into an empty/deleted library, and caps restored provenance at
+  `high` / `source: import` / `origin: import` instead of recreating forged
+  `user-confirmed` cards.
+- Entry ids are restricted to path-safe ASCII tokens; traversal/control ids are
+  rejected at load and restore, preventing export poisoning.
+- Destructive operations (`memory_delete`, `memory_restore apply`, and
+  `memory_arbitrate`) now require the target card id to appear in the current
+  user message when `requireConfirmation` is enabled (default `true`).
+- Added `memory_import` for verified export directories under `<snapshots>/exports`.
+  Imported cards enter the `imported` staging scope, never inject until
+  `memory_arbitrate confirm-import`, and do not count toward `liveCount`.
+- Snapshots and exports require the user tier and no longer fall back into the
+  project repository. The export root is `<user-tier>/snapshots/exports`;
+  manual snapshots retain at most 50 and auto-named exports at most 20.
+- Expanded credential patterns (GitHub OAuth tokens, GitLab, npm, Google API,
+  Stripe) across write blocking and read/export redaction.
+
+**DSH 0.3.x consolidation reliability**
+
+- Removed the legacy DSH 0.2 `start()` tool-bearing child path; hosts without
+  `startActivation()` fall back to the tool-less direct model path.
+- Child startup now has a real timeout/abort race; a hung start cannot wedge a
+  session, late resolutions are disposed, and cancelled reservations reject late
+  child creation.
+- Child failures are classified by typed errors (`ChildUnavailableError`,
+  `ChildStartError`, `ChildRunError`); fallback latch no longer depends on brittle
+  message regexes, and a published child that fails no longer falls back to a
+  second direct write batch.
+- The consolidator cannot rewrite a `user-confirmed` card's text
+  (`MEMORY_PROTECTED_ENTRY`), and the child prompt redacts stored credentials.
+- Direct fallback action overflow is reported instead of silently sliced, and
+  direct fallback deletes obey the same confirmation rule.
+
+**Diagnostics and injection**
+
+- `memory_status` / `describe()` now report `budgetOmitted` cards dropped by
+  `injectChars`; the default budget is raised to 8000 and effective entries sort
+  by confidence before recency.
+- Duplicate add now updates a default-key card's subject/key when supplied and
+  refuses conflicting explicit keys with a teaching error.
+- Snapshots validate `kind` on write and filter invalid ids on list.
+- CI workflow now targets Windows, Ubuntu, and macOS runners.
+
 ## 1.3.2
 
 Gate recall tuning after v1.3.1.

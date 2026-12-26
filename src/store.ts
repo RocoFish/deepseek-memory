@@ -77,7 +77,7 @@ export type MemoryScope = 'session' | 'project' | 'personal-topic' | 'personal-g
 /** Which scopes a tier's store may hold. Anything else is a scope violation. */
 export const TIER_SCOPES: Readonly<Record<MemoryTier, readonly MemoryScope[]>> = {
   project: ['project'],
-  user: ['personal-global', 'personal-topic'],
+  user: ['personal-global', 'personal-topic', 'imported'],
 }
 
 /** Lifecycle state of one card. */
@@ -116,7 +116,7 @@ export interface MemoryEntry {
   /** Last modification time, epoch milliseconds. */
   readonly updatedAt: number
   /** How the entry last changed, for audit and for the UI. */
-  readonly origin: 'user' | 'assistant' | 'consolidator'
+  readonly origin: 'user' | 'assistant' | 'consolidator' | 'import'
   /** The session that produced the entry, when known. */
   readonly sourceSession?: string
 }
@@ -195,14 +195,20 @@ function normalizeStatus(value: unknown): MemoryStatus {
 
 /** Normalize one origin value; unknown values degrade to consolidator. */
 function normalizeOrigin(value: unknown): MemoryEntry['origin'] {
-  return value === 'user' || value === 'assistant' ? value : 'consolidator'
+  return value === 'user' || value === 'assistant' || value === 'import' ? value : 'consolidator'
 }
 
 /** Default confidence/source for a write from one origin. */
 function defaultProvenance(origin: MemoryEntry['origin']): { confidence: MemoryConfidence; source: MemorySource } {
   if (origin === 'user') return { confidence: 'user-confirmed', source: 'user' }
   if (origin === 'assistant') return { confidence: 'high', source: 'assistant' }
+  if (origin === 'import') return { confidence: 'medium', source: 'import' }
   return { confidence: 'medium', source: 'assistant' }
+}
+
+/** Live cards compete for the configured budget; imported staging cards do not. */
+function isLiveEntry(entry: MemoryEntry): boolean {
+  return entry.scope !== 'imported' && (entry.status === 'active' || entry.status === 'disputed')
 }
 
 /** Validate a bounded readonly list of ids, such as supersedes. */
@@ -228,23 +234,20 @@ function validateIdList(value: unknown, source: string): string[] {
         'MEMORY_STORE_MALFORMED',
       )
     }
-    if (item === '' || codePointLength(item) > MAX_ID_CHARS) {
-      throw new MemoryError(
-        `memory store at ${source} has an invalid supersedes id; ids are limited to ${MAX_ID_CHARS} characters.`,
-        'MEMORY_STORE_MALFORMED',
-      )
-    }
-    result.push(item)
+    result.push(validateId(item, source))
   }
   return result
 }
 
-/** Validate an explicitly supplied id. */
+/** Validate an explicitly supplied id against path and token syntax. */
 function validateId(value: string, source: string): string {
   const trimmed = value.trim()
-  if (trimmed === '' || codePointLength(trimmed) > MAX_ID_CHARS) {
+  if (trimmed === ''
+    || codePointLength(trimmed) > MAX_ID_CHARS
+    || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(trimmed)
+    || trimmed.includes('..')) {
     throw new MemoryError(
-      `memory store at ${source} has an invalid entry id; ids must be 1-${MAX_ID_CHARS} characters.`,
+      `memory store at ${source} has an invalid entry id "${value}"; ids must start with an alphanumeric character and contain only ASCII letters, digits, dot, underscore, or hyphen`,
       'MEMORY_STORE_MALFORMED',
     )
   }
@@ -259,7 +262,9 @@ function normalizeConfidence(value: unknown): MemoryConfidence {
 /** Normalize one source value. */
 function normalizeSource(value: unknown, origin: MemoryEntry['origin']): MemorySource {
   if (value === 'user' || value === 'assistant' || value === 'dream' || value === 'import') return value
-  return origin === 'user' ? 'user' : 'assistant'
+  if (origin === 'user') return 'user'
+  if (origin === 'import') return 'import'
+  return 'assistant'
 }
 
 /**
@@ -442,9 +447,9 @@ export class MemoryStore {
     return this.#entries.length
   }
 
-  /** Number of live (active or disputed) entries, the count the entry cap binds. */
+  /** Number of live (active or disputed, non-staged) entries, the count the entry cap binds. */
   get liveCount(): number {
-    return this.#entries.filter(entry => entry.status === 'active' || entry.status === 'disputed').length
+    return this.#entries.filter(isLiveEntry).length
   }
 
   /** Live cards above the configured ceiling; non-zero only in recovery mode. */
@@ -580,7 +585,7 @@ export class MemoryStore {
     }
     // The entry cap binds live cards only: superseded and archived cards are
     // kept for replay and must not crowd out facts that are actually in force.
-    const liveCount = loaded.filter(entry => entry.status === 'active' || entry.status === 'disputed').length
+    const liveCount = loaded.filter(isLiveEntry).length
     if (liveCount > this.#limits.maxEntries && options.allowLiveOverflow !== true) {
       throw new MemoryError(
         `memory store at ${source} holds ${liveCount} live entries, above the configured maximum of ${this.#limits.maxEntries}. Remove some entries in the file and try again.`,
@@ -654,13 +659,43 @@ export class MemoryStore {
     confidence?: MemoryConfidence
     source?: MemorySource
     supersedes?: readonly string[]
-  }): { entry: MemoryEntry; created: boolean; restored: boolean } {
+  }): { entry: MemoryEntry; created: boolean; restored: boolean; updated: boolean } {
     const text = this.#validateText(input.text)
     const id = entryId(text)
     const duplicate = this.#entries.find(entry => entry.text.trim().toLowerCase() === text.trim().toLowerCase())
     if (duplicate !== undefined) {
-      if (duplicate.status === 'active' || duplicate.status === 'disputed') {
-        return { entry: duplicate, created: false, restored: false }
+      if (duplicate.scope === 'imported') {
+        throw new MemoryError(
+          `that text is staged as imported card ${duplicate.id}; confirm or remove the imported card before adding it again.`,
+          'MEMORY_ENTRY_DUPLICATE',
+        )
+      }
+      if (isLiveEntry(duplicate)) {
+        const hasRegistration = input.subject !== undefined || input.key !== undefined
+        if (!hasRegistration) return { entry: duplicate, created: false, restored: false, updated: false }
+        const nextSubject = input.subject === undefined ? duplicate.subject : normalizeLabel(input.subject, duplicate.subject)
+        const nextKey = input.key === undefined ? duplicate.key : normalizeLabel(input.key, duplicate.id)
+        if (nextSubject === duplicate.subject && nextKey === duplicate.key) {
+          return { entry: duplicate, created: false, restored: false, updated: false }
+        }
+        if (duplicate.key !== duplicate.id) {
+          throw new MemoryError(
+            `that text is already stored as entry ${duplicate.id} under an explicit key "${duplicate.key}"; use memory_update to change its subject or key instead of adding it again.`,
+            'MEMORY_ENTRY_DUPLICATE',
+          )
+        }
+        const updated: MemoryEntry = {
+          ...duplicate,
+          subject: nextSubject,
+          key: nextKey,
+          tags: input.tags === undefined ? duplicate.tags : validateTags(input.tags, 'a duplicate memory entry'),
+          updatedAt: input.now,
+          origin: input.origin,
+        }
+        this.#entries[this.#entries.indexOf(duplicate)] = updated
+        this.#revision += 1
+        this.#updatedAt = input.now
+        return { entry: updated, created: false, restored: false, updated: true }
       }
       // A dead card with the same fact is reactivated instead of silently
       // reporting "already remembered" while leaving an archived version dead.
@@ -674,6 +709,8 @@ export class MemoryStore {
       const revived: MemoryEntry = {
         ...duplicate,
         text,
+        subject: input.subject === undefined ? duplicate.subject : normalizeLabel(input.subject, duplicate.subject),
+        key: input.key === undefined ? duplicate.key : normalizeLabel(input.key, duplicate.id),
         status: 'active',
         confidence: input.confidence ?? provenance.confidence,
         source: input.source ?? provenance.source,
@@ -685,7 +722,7 @@ export class MemoryStore {
       this.#entries[this.#entries.indexOf(duplicate)] = revived
       this.#revision += 1
       this.#updatedAt = input.now
-      return { entry: revived, created: false, restored: true }
+      return { entry: revived, created: false, restored: true, updated: false }
     }
     const idCollision = this.#entries.find(entry => entry.id === id)
     if (idCollision !== undefined) {
@@ -735,7 +772,7 @@ export class MemoryStore {
     this.#entries.push(entry)
     this.#revision += 1
     this.#updatedAt = input.now
-    return { entry, created: true, restored: false }
+    return { entry, created: true, restored: false, updated: false }
   }
 
   /**
@@ -774,6 +811,12 @@ export class MemoryStore {
       )
     }
     const textChanged = text !== current.text
+    if (textChanged && input.origin === 'consolidator' && current.confidence === 'user-confirmed') {
+      throw new MemoryError(
+        `entry ${current.id} is user-confirmed; the consolidator cannot rewrite its text. Leave the card for the user to confirm or arbitrate explicitly.`,
+        'MEMORY_PROTECTED_ENTRY',
+      )
+    }
     const provenance = textChanged
       ? defaultProvenance(input.origin)
       : { confidence: current.confidence, source: current.source }
@@ -849,8 +892,8 @@ export class MemoryStore {
       )
     }
     const nextStatus = input.status ?? current.status
-    const wasLive = current.status === 'active' || current.status === 'disputed'
-    const willBeLive = nextStatus === 'active' || nextStatus === 'disputed'
+    const wasLive = current.scope !== 'imported' && (current.status === 'active' || current.status === 'disputed')
+    const willBeLive = scope !== 'imported' && (nextStatus === 'active' || nextStatus === 'disputed')
     if (willBeLive && !wasLive && this.liveCount >= this.#limits.maxEntries) {
       throw new MemoryError(
         `this memory tier already holds its maximum of ${this.#limits.maxEntries} live entries; archive or delete another card before restoring this one to active.`,
@@ -884,6 +927,7 @@ export class MemoryStore {
    * into a second loss. Every other caller must use the validated paths.
    */
   upsertRestored(entry: MemoryEntry): void {
+    validateId(entry.id, `restoring into the ${this.tier} tier`)
     if (containsSecret(entry.text)) {
       throw new MemoryError(
         'restoring this card would write credential-shaped text into memory; refusing to restore it.',
@@ -894,7 +938,7 @@ export class MemoryStore {
     const next = index === -1
       ? [...this.#entries, entry]
       : this.#entries.map((existing, position) => (position === index ? entry : existing))
-    const liveCount = next.filter(candidate => candidate.status === 'active' || candidate.status === 'disputed').length
+    const liveCount = next.filter(isLiveEntry).length
     if (liveCount > this.#limits.maxEntries) {
       throw new MemoryError(
         `restoring this card would leave ${liveCount} live entries in the ${this.tier} tier, above the configured maximum of ${this.#limits.maxEntries}. Remove or archive another card first.`,

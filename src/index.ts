@@ -26,16 +26,16 @@ import type { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 // environment candidates (USERPROFILE, HOMEDRIVE/HOMEPATH) simply never match
 // on POSIX, which is the correct outcome there.
 import { randomUUID } from 'node:crypto'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { resolveConfig, type MemoryConfig } from './config.ts'
 import { consolidateTurn, type TurnCapture } from './consolidate.ts'
 import { createMemoryUserMessage } from './message.ts'
 import { isAbsolutePathForPlatform } from './path-guard.ts'
-import { MEMORY_SECTION, MEMORY_SECTION_ORDER, renderMemory, type TierView } from './prompt.ts'
-import { detectScopeViolation, resolveEffective } from './scope.ts'
+import { renderInjection } from './injection.ts'
+import { MEMORY_SECTION, MEMORY_SECTION_ORDER } from './prompt.ts'
 import { maybeAutoSnapshot } from './snapshot.ts'
 import { MemoryRuntime } from './runtime.ts'
-import { MemoryError, type MemoryEntry, type MemoryTier } from './store.ts'
+import { MemoryError } from './store.ts'
 import { canNarrowChildren, MEMORY_TOOL_NAMES, narrowConsolidatorChild, type ChildRegistry, type SubagentConsolidator } from './subagent.ts'
 import { createMemoryTools } from './tools.ts'
 
@@ -95,11 +95,6 @@ interface TurnState {
 }
 
 /** The label shown as the tier heading in the injected prompt section. */
-const TIER_LABELS: Record<MemoryTier, string> = {
-  project: 'Project memory (this repository)',
-  user: 'User memory (standing personal facts)',
-}
-
 /** Pull plain text out of a message's content blocks, ignoring reasoning and non-text. */
 function textBlocks(content: unknown): string {
   if (!Array.isArray(content)) return ''
@@ -258,17 +253,18 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
    * then restricts its tools and shadows the deployment persona in the child's
    * own scope before the child's first prompt assembly.
    */
-  const pendingChildren = new Map<string, { narrowed: boolean }>()
+  const pendingChildren = new Map<string, { narrowed: boolean; canceled: boolean }>()
   const childRegistry: ChildRegistry = {
     reserve() {
       const id = randomUUID()
-      const record = { narrowed: false }
+      const record = { narrowed: false, canceled: false }
       pendingChildren.set(id, record)
       consolidatorIds.add(id)
       return {
         id,
         markNarrowed: () => { record.narrowed = true },
         isNarrowed: () => record.narrowed,
+        cancel: () => { record.canceled = true },
         release: () => {
           pendingChildren.delete(id)
           consolidatorIds.delete(id)
@@ -315,29 +311,11 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
           const sessionId = typeof context?.session?.id === 'string' ? context.session.id : undefined
           const fromSession = readSessionCwd(context?.session)
           const projectDir = fromSession ?? (sessionId === undefined ? undefined : turns.get(sessionId)?.cwd) ?? hostCwd
-          const stores = runtime.stores(projectDir)
-          // Resolve scope precedence before rendering: when the same (subject,
-          // key) exists in several layers, the project value wins and the
-          // shadowed copies are not injected as if they were separate facts.
-          // Only cards that resolution actually put in force are injected:
-          // imported, superseded, archived, scope-violating, and out-of-subject
-          // personal-topic cards are excluded and must stay out of the prompt.
-          // The project directory's basename is the one subject the plugin can
-          // establish for a request without asking the user.
-          const subjects = projectDir === undefined ? undefined : [basename(projectDir)]
-          const eligible = stores.flatMap(({ tier, store }) =>
-            store.entries().filter(entry => !detectScopeViolation(entry, tier)))
-          const effective = new Set(
-            resolveEffective(eligible, subjects === undefined ? {} : { subjects })
-              .groups.map(group => group.effective),
-          )
-          const views: TierView[] = stores.map(({ tier, store }) => ({
-            tier,
-            label: TIER_LABELS[tier],
-            entries: store.entries().filter((entry: MemoryEntry) =>
-              !detectScopeViolation(entry, tier) && effective.has(entry)),
-          }))
-          return renderMemory(views, config.injectChars).text
+          // Resolve scope precedence before rendering: imported, superseded,
+          // archived, scope-violating, and out-of-subject personal-topic cards
+          // must stay out of the prompt; the project directory basename is the
+          // one subject the plugin can establish without asking the user.
+          return renderInjection(runtime, projectDir, config.injectChars).rendered.text
         } catch (error) {
           // A broken store must not break the request. The tools report the
           // detail; the prompt just goes without memory this once.
@@ -422,6 +400,7 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
         state.consumed = false
       }
       state.user.push(contribution.text)
+      runtime.noteSessionUserTexts(sessionId, state.user)
     } else {
       state.assistant.push(contribution.text)
     }
@@ -468,6 +447,9 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
     if (agent === undefined || id === undefined) return undefined
     const record = pendingChildren.get(id)
     if (record !== undefined) {
+      if (record.canceled) {
+        throw new Error('MEMORY_CHILD_UNAVAILABLE: the consolidation child activation was cancelled before it was published')
+      }
       narrowConsolidatorChild(agent)
       record.narrowed = true
       return undefined
@@ -484,7 +466,11 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
   register('agent-disposed listener', () => ctx.on('agent/disposed', (...args: unknown[]) => {
     const [payload] = args as [{ agent?: { id?: unknown } } | undefined]
     const id = payload?.agent?.id
-    if (typeof id === 'string') turns.delete(id)
+    if (typeof id === 'string') {
+      turns.delete(id)
+      warnedRelativeCwd.delete(id)
+      runtime.clearSessionUserTexts(id)
+    }
   }))
 
   const maybeConsolidate = (sessionId: string, agent: Agent | undefined): void => {
@@ -581,9 +567,11 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
     disposed = true
     lifetime.abort()
     turns.clear()
+    warnedRelativeCwd.clear()
     pendingChildren.clear()
     consolidatorIds.clear()
     runtime.disarmAllMutationBudgets()
+    runtime.clearSessionUserTexts()
   }
 }
 

@@ -38,6 +38,11 @@ export interface MemoryConfig {
   /** Keep the previous revision of each store in `history/`. */
   readonly keepHistory: boolean
   /**
+   * Require destructive memory operations to be confirmed by the current
+   * user's message (the target card id must appear in that message).
+   */
+  readonly requireConfirmation: boolean
+  /**
    * Which registered **subagent provider** the consolidator child is started on.
    * This is a provider *name*, not a model route — they are different namespaces
    * and conflating them silently breaks deployments that register their own.
@@ -63,11 +68,12 @@ export const DEFAULT_CONFIG: MemoryConfig = {
   project: true,
   maxEntries: 50,
   maxEntryChars: 500,
-  injectChars: 4000,
+  injectChars: 8000,
   tools: true,
   consolidation: 'gated',
   minTurnsBetweenRuns: 1,
   keepHistory: true,
+  requireConfirmation: true,
   consolidationSubagentProvider: 'spawn',
   consolidationRouteProvider: undefined,
   consolidationRouteModel: undefined,
@@ -144,6 +150,7 @@ export function resolveConfig(raw: unknown): MemoryConfig {
       : DEFAULT_CONFIG.consolidation,
     minTurnsBetweenRuns: positive(input.minTurnsBetweenRuns, DEFAULT_CONFIG.minTurnsBetweenRuns, 0, LIMITS.minTurnsBetweenRuns),
     keepHistory: booleanOption(input.keepHistory, DEFAULT_CONFIG.keepHistory),
+    requireConfirmation: booleanOption(input.requireConfirmation, DEFAULT_CONFIG.requireConfirmation),
     consolidationSubagentProvider: optionalString(input.consolidationSubagentProvider) ?? DEFAULT_CONFIG.consolidationSubagentProvider,
     consolidationRouteProvider: optionalString(input.consolidationRouteProvider),
     consolidationRouteModel: optionalString(input.consolidationRouteModel),

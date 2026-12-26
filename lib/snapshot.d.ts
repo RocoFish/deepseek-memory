@@ -11,6 +11,8 @@ export type SnapshotKind = 'pre-op' | 'pre-restore' | 'daily' | 'weekly' | 'manu
  * everything — an explicit human request is not pruned by policy.
  */
 export declare const SNAPSHOT_RETENTION: Readonly<Record<SnapshotKind, number>>;
+/** Automatic export directories kept inside the export root. */
+export declare const MAX_EXPORT_DIRS = 20;
 /** One snapshot's payload: both tiers' store files, whole. */
 export interface SnapshotFile {
     readonly snapshotVersion: number;
@@ -33,11 +35,13 @@ export interface SnapshotMeta {
     readonly file: string;
 }
 /**
- * The directory snapshots live in: the user tier's directory when the user
- * tier exists, otherwise the project tier's. Both capture targets stay
- * outside this directory, so a snapshot can never recursively contain itself.
+ * The directory snapshots live in: inside the user tier, never the project
+ * tier. Both capture targets stay outside this directory, so a snapshot can
+ * never recursively contain itself or leak into a shared repository.
  */
 export declare function snapshotBaseDir(runtime: MemoryRuntime, projectDir?: string | null): string;
+/** Validate the snapshots directory and return the export root under it. */
+export declare function snapshotExportsRoot(runtime: MemoryRuntime, projectDir?: string | null): string;
 /**
  * Every enabled tier's on-disk store file, keyed by tier.
  *
@@ -54,7 +58,9 @@ export declare function readCurrentStores(runtime: MemoryRuntime, projectDir?: s
  * than snapshotted empty — restoring an empty snapshot would look like data
  * loss and be hard to distinguish from the real thing.
  */
-export declare function createSnapshot(runtime: MemoryRuntime, kind: SnapshotKind, trigger: string, now?: number, projectDir?: string | null): SnapshotMeta;
+export declare function createSnapshot(runtime: MemoryRuntime, kind: SnapshotKind, trigger: string, now?: number, projectDir?: string | null, options?: {
+    allowEmpty?: boolean;
+}): SnapshotMeta;
 /** Every snapshot, newest first. A missing directory is an empty list, not an error. */
 export declare function listSnapshots(runtime: MemoryRuntime, projectDir?: string | null): SnapshotMeta[];
 /** Load and validate one snapshot by id. */
@@ -65,6 +71,8 @@ export declare function loadSnapshot(runtime: MemoryRuntime, id: string, project
  * pruning is hygiene, and losing hygiene must never lose the snapshots themselves.
  */
 export declare function pruneSnapshots(runtime: MemoryRuntime, projectDir?: string | null): void;
+/** Prune old auto-named export directories, never explicit user destinations. */
+export declare function pruneExports(runtime: MemoryRuntime, projectDir?: string | null): void;
 /**
  * The slow-drift safety net: a daily snapshot when none exists today, a
  * weekly when none exists this ISO week.
