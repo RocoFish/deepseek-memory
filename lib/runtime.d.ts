@@ -20,6 +20,8 @@ export declare const MAX_HISTORY_FILES = 20;
 export declare const MAX_HISTORY_BYTES: number;
 /** Name of the per-tier lock file serializing commits across processes. */
 export declare const LOCK_FILE = ".memory-store.lock";
+/** Return the ids that do not appear as complete tokens in the given user text. */
+export declare function findUnconfirmedIds(texts: readonly string[], ids: readonly string[]): string[];
 /** One resolved store location. */
 export interface TierLocation {
     readonly tier: MemoryTier;
@@ -67,6 +69,10 @@ export declare class MemoryRuntime {
         maxEntries: number;
         maxEntryChars: number;
     };
+    /** Configured injection character budget. */
+    injectionChars(): number;
+    /** Project directory resolved for diagnostics and injection. */
+    projectDirectoryFor(projectDir?: string | null): string | undefined;
     store(tier: MemoryTier, projectDir?: string | null): MemoryStore;
     /** Every enabled tier's store, in injection priority order. */
     stores(projectDir?: string | null): {
@@ -115,6 +121,15 @@ export declare class MemoryRuntime {
      * to a single active scoped budget, preserving fail-closed behaviour.
      */
     gateMutation(agentId?: string): void;
+    /** Remember the current turn's user messages for destructive-action confirmation. */
+    noteSessionUserTexts(sessionId: string, texts: readonly string[]): void;
+    /** Drop confirmation state for a disposed session, or every session when omitted. */
+    clearSessionUserTexts(sessionId?: string): void;
+    /**
+     * Require each target card id to appear as a complete token in the current
+     * user message for this session before a destructive operation may run.
+     */
+    confirmDestructive(agentId: string | undefined, ids: readonly string[]): void;
     /**
      * Atomically apply and persist one tier's mutation.
      *
@@ -142,6 +157,7 @@ export declare class MemoryRuntime {
         liveEntries: number;
         liveOverflow: number;
         nonInjectableLive: number;
+        budgetOmitted: number;
         revision: number;
         readable: boolean;
     }[];

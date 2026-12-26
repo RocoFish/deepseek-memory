@@ -83,6 +83,12 @@ function omittedFooter(omitted: number): string {
 export function renderMemory(tiers: readonly TierView[], budgetChars: number): RenderedMemory {
   // De-duplicate by id in tier order: one fact stored in both tiers reads once.
   const seen = new Set<string>()
+  const confidenceRank: Record<MemoryEntry['confidence'], number> = {
+    'user-confirmed': 0,
+    high: 1,
+    medium: 2,
+    low: 3,
+  }
   const candidates = tiers
     .map(view => ({
       view,
@@ -90,7 +96,9 @@ export function renderMemory(tiers: readonly TierView[], budgetChars: number): R
         if (seen.has(entry.id)) return false
         seen.add(entry.id)
         return true
-      }),
+      }).sort((left, right) =>
+        confidenceRank[left.confidence] - confidenceRank[right.confidence]
+        || right.updatedAt - left.updatedAt),
     }))
     .filter(item => item.entries.length > 0)
   const total = candidates.reduce((sum, item) => sum + item.entries.length, 0)

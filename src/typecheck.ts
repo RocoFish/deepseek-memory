@@ -34,7 +34,7 @@ import type { PromptSectionOrderName } from '@deepseek-ai/dsh-system-prompt'
 import type { ToolDefinition as SdkToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { ObjectJsonSchema, ToolDefinition } from './define.ts'
 import type { createMemoryUserMessage } from './message.ts'
-import type { SubagentConsolidator, SubagentRunLike, SubagentStartLike } from './subagent.ts'
+import type { SubagentConsolidator, SubagentRunLike } from './subagent.ts'
 
 type Assert<T extends true> = T
 
@@ -49,7 +49,7 @@ export type _ServiceFitsConsolidator = Assert<SubagentRuntime extends SubagentCo
 export type _CtxHasSubagents = Assert<Context['subagents'] extends SubagentRuntime ? true : never>
 
 // The spawning agent the plugin passes as `parent` is exactly an `Agent`.
-export type _ParentIsAgent = Assert<SubagentStartLike['parent'] extends Agent ? true : never>
+export type _ParentIsAgent = Assert<SubagentActivationSpec['parent'] extends Agent ? true : never>
 
 // The activation request built by the plugin (provider, label, reserved child
 // id, prompt, parent, signal, caller delivery, output schema) must stay a valid

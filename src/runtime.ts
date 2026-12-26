@@ -14,6 +14,7 @@
  * @module deepseek-memory/runtime
  */
 import { createHash, randomUUID } from 'node:crypto'
+import { renderInjection } from './injection.ts'
 import { closeSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import type { MemoryConfig } from './config.ts'
@@ -87,6 +88,15 @@ function readProcessStartTime(pid: number): string | undefined {
   } catch {
     return undefined
   }
+}
+
+/** Return the ids that do not appear as complete tokens in the given user text. */
+export function findUnconfirmedIds(texts: readonly string[], ids: readonly string[]): string[] {
+  const joined = texts.join('\n')
+  return ids.filter((id) => {
+    const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return !new RegExp(`(?:^|[^A-Za-z0-9._-])${escaped}(?:$|[^A-Za-z0-9._-])`, 'i').test(joined)
+  })
 }
 
 /** SHA-256 of one file's exact bytes, or the missing-file sentinel. */
@@ -164,6 +174,7 @@ export class MemoryRuntime {
    */
   #scopedMutationBudgets = new Map<string, number>()
   #unscopedMutationBudget: number | undefined
+  #sessionUserTexts = new Map<string, string[]>()
 
   /**
    * @param config - validated plugin configuration.
@@ -244,6 +255,16 @@ export class MemoryRuntime {
   /** The store for one tier, loaded from disk on first use. */
   storeLimits(): { maxEntries: number; maxEntryChars: number } {
     return { maxEntries: this.#config.maxEntries, maxEntryChars: this.#config.maxEntryChars }
+  }
+
+  /** Configured injection character budget. */
+  injectionChars(): number {
+    return this.#config.injectChars
+  }
+
+  /** Project directory resolved for diagnostics and injection. */
+  projectDirectoryFor(projectDir?: string | null): string | undefined {
+    return this.#projectDirFor(projectDir)
   }
 
   /** Read `memory.json` after re-validating it as a regular file in its tier. */
@@ -423,6 +444,46 @@ export class MemoryRuntime {
       )
     }
     consume(remaining - 1)
+  }
+
+  /** Remember the current turn's user messages for destructive-action confirmation. */
+  noteSessionUserTexts(sessionId: string, texts: readonly string[]): void {
+    if (texts.length === 0) this.#sessionUserTexts.delete(sessionId)
+    else this.#sessionUserTexts.set(sessionId, [...texts])
+  }
+
+  /** Drop confirmation state for a disposed session, or every session when omitted. */
+  clearSessionUserTexts(sessionId?: string): void {
+    if (sessionId === undefined) this.#sessionUserTexts.clear()
+    else this.#sessionUserTexts.delete(sessionId)
+  }
+
+  /**
+   * Require each target card id to appear as a complete token in the current
+   * user message for this session before a destructive operation may run.
+   */
+  confirmDestructive(agentId: string | undefined, ids: readonly string[]): void {
+    if (!this.#config.requireConfirmation || ids.length === 0) return
+    if (agentId === undefined || agentId === '') {
+      throw new MemoryError(
+        'this destructive memory operation requires confirmation, but the tool call carries no agent/session id. Ask the user to confirm the target card id in the current message.',
+        'MEMORY_CONFIRMATION_REQUIRED',
+      )
+    }
+    const texts = this.#sessionUserTexts.get(agentId)
+    if (texts === undefined || texts.length === 0) {
+      throw new MemoryError(
+        `this destructive memory operation requires confirmation. Ask the user to include the target card id (${ids.join(', ')}) in the current message before retrying.`,
+        'MEMORY_CONFIRMATION_REQUIRED',
+      )
+    }
+    const missing = findUnconfirmedIds(texts, ids)
+    if (missing.length > 0) {
+      throw new MemoryError(
+        `this destructive memory operation requires confirmation: the current user message does not mention ${missing.join(', ')}. Ask the user to include the exact card id in the current message before retrying.`,
+        'MEMORY_CONFIRMATION_REQUIRED',
+      )
+    }
   }
 
   /** Serialize all mutations for one tier/project inside this runtime. */
@@ -825,12 +886,14 @@ export class MemoryRuntime {
     liveEntries: number
     liveOverflow: number
     nonInjectableLive: number
+    budgetOmitted: number
     revision: number
     readable: boolean
   }[] {
     const effectiveProjectDir = this.#projectDirFor(projectDir)
     const subject = effectiveProjectDir === undefined ? undefined : basename(effectiveProjectDir).toLowerCase()
     const hiddenLive = (tier: MemoryTier, store: MemoryStore): number => store.entries().filter((entry) => {
+      if (entry.scope === 'imported') return false
       if (entry.status !== 'active' && entry.status !== 'disputed') return false
       if (!TIER_SCOPES[tier].includes(entry.scope)) return true
       if (entry.scope === 'personal-topic') {
@@ -838,10 +901,21 @@ export class MemoryRuntime {
       }
       return false
     }).length
+    let injection: ReturnType<typeof renderInjection> | undefined
+    try {
+      injection = renderInjection(this, projectDir)
+    } catch {
+      injection = undefined
+    }
+    const injected = new Set(injection?.rendered.injected ?? [])
     return this.enabledTiers(projectDir).map((tier) => {
       const location = this.#location(tier, projectDir)
       try {
         const store = this.store(tier, projectDir)
+        const view = injection?.views.find(candidate => candidate.tier === tier)
+        const budgetOmitted = view === undefined
+          ? 0
+          : view.entries.filter(entry => !injected.has(entry)).length
         return {
           tier,
           file: location.file,
@@ -850,6 +924,7 @@ export class MemoryRuntime {
           liveEntries: store.liveCount,
           liveOverflow: store.liveOverflow,
           nonInjectableLive: hiddenLive(tier, store),
+          budgetOmitted,
           revision: store.revision,
           readable: true,
         }
@@ -862,6 +937,7 @@ export class MemoryRuntime {
           liveEntries: 0,
           liveOverflow: 0,
           nonInjectableLive: 0,
+          budgetOmitted: 0,
           revision: 0,
           readable: false,
         }

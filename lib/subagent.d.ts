@@ -25,12 +25,31 @@
  * @module deepseek-memory/subagent
  */
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import type { SubagentActivationSpec } from '@deepseek-ai/dsh-subagent';
-import type { ToolRestriction } from '@deepseek-ai/dsh-tools';
 import type { ObjectJsonSchema } from './define.ts';
 import type { MemoryRuntime } from './runtime.ts';
 import type { MemoryTier } from './store.ts';
+/** A child that cannot be narrowed or started on this host; safe to fall back. */
+export declare class ChildUnavailableError extends Error {
+    readonly name = "ChildUnavailableError";
+    readonly code = "MEMORY_CHILD_UNAVAILABLE";
+    constructor(message: string);
+}
+/** A start attempt failed before a child was published. */
+export declare class ChildStartError extends Error {
+    readonly name = "ChildStartError";
+    readonly code = "MEMORY_CHILD_START";
+    readonly unavailable: boolean;
+    constructor(message: string, unavailable?: boolean);
+}
+/** A published child failed during its run, possibly after writing memory. */
+export declare class ChildRunError extends Error {
+    readonly name = "ChildRunError";
+    readonly code = "MEMORY_CHILD_RUN";
+    readonly revisionBefore: number;
+    readonly revisionAfter: number;
+    constructor(message: string, revisionBefore: number, revisionAfter: number);
+}
 /** Names of the tools this plugin registers. The child is filtered to exactly these. */
 export declare const MEMORY_TOOL_NAMES: readonly ["memory_add", "memory_update", "memory_delete", "memory_list", "memory_search", "memory_status"];
 /**
@@ -61,13 +80,6 @@ export interface SubagentConsolidator {
     getProvider?(name: string): {
         readonly continuable?: boolean;
     } | undefined;
-    /**
-     * Legacy DSH 0.2 entry point with per-request narrowing knobs.
-     * @param name - the registered provider name.
-     * @param request - label, prompt, parent, signal, and the optional narrowing knobs.
-     * @returns the published run, whose result settles when the child finishes.
-     */
-    start?(name: string, request: SubagentStartLike): Promise<SubagentRunLike>;
 }
 /**
  * Whether the host offers a subagent entry point this plugin can narrow.
@@ -87,6 +99,8 @@ export interface ChildReservation {
     markNarrowed(): void;
     /** Whether narrowing was actually applied before the child was published. */
     isNarrowed(): boolean;
+    /** Mark cancelled so a late `agent/created` rejects instead of publishing. */
+    cancel(): void;
     /** Forget the reservation once the start attempt has settled. */
     release(): void;
 }
@@ -111,22 +125,6 @@ export declare const PERSONA_PREFIX_SECTION = "deployment:persona-prefix";
  * @param agent - the newly created agent record from the `agent/created` payload.
  */
 export declare function narrowConsolidatorChild(agent: unknown): void;
-/** The request fields this plugin sets. Mirrors `SubagentStartRequest`. */
-export interface SubagentStartLike {
-    readonly label?: string;
-    /**
-     * Mutable array, matching `SubagentStartRequest.prompt` exactly. Declaring it
-     * `readonly` reads better but makes this interface *narrower* in the wrong
-     * direction: a function accepting the real request would then not accept this
-     * one, and the conformance check in `typecheck.ts` fails.
-     */
-    readonly prompt: ContentBlock[];
-    readonly parent: Agent;
-    readonly signal: AbortSignal;
-    readonly toolFilter?: ToolRestriction;
-    readonly persona?: string;
-    readonly outputSchema?: ObjectJsonSchema;
-}
 /** The run handle this plugin uses. Mirrors `SubagentRun`. */
 export interface SubagentRunLike {
     readonly result: Promise<{

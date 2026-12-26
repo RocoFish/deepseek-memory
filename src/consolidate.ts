@@ -23,10 +23,17 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MemoryConfig } from './config.ts'
 import { describeDecision, evaluateGate, type GateDecision } from './gate.ts'
 import { createMemoryUserMessage } from './message.ts'
-import type { MemoryRuntime } from './runtime.ts'
+import { findUnconfirmedIds, type MemoryRuntime } from './runtime.ts'
 import { resolveEffective } from './scope.ts'
 import { MemoryError, type MemoryTier } from './store.ts'
-import { runChildConsolidation, type ChildRegistry, type SubagentConsolidator } from './subagent.ts'
+import {
+  ChildRunError,
+  ChildStartError,
+  ChildUnavailableError,
+  runChildConsolidation,
+  type ChildRegistry,
+  type SubagentConsolidator,
+} from './subagent.ts'
 import { redactForModel, sanitizeUntrusted, wrapUntrusted } from './untrusted.ts'
 
 /** Hard cap on proposals applied from one run, so one bad run cannot rewrite a whole store. */
@@ -319,7 +326,9 @@ export async function applyActions(
               ? `add ${tier} ${result.entry.id}`
               : result.restored
                 ? `restore ${tier} ${result.entry.id} (archived card reactivated)`
-                : `add ${tier} ${result.entry.id} (already present)`)
+                : result.updated
+                  ? `update registration ${tier} ${result.entry.id}`
+                  : `add ${tier} ${result.entry.id} (already present)`)
           } else if (action.op === 'update') {
             const entry = store.update({
               id: action.id,
@@ -472,13 +481,27 @@ export async function consolidateDirect(
       deps.warn('consolidator reply was not a change set; ignored')
       return { ran: true, reason, applied: [], rejected: ['reply was not a valid change set'] }
     }
-    const raw = (parsed as { actions: unknown[] }).actions.slice(0, MAX_ACTIONS_PER_RUN)
+    const proposed = (parsed as { actions: unknown[] }).actions
+    const raw = proposed.slice(0, MAX_ACTIONS_PER_RUN)
     const actions: ProposedAction[] = []
     const rejected: string[] = []
+    if (proposed.length > raw.length) {
+      rejected.push(`${proposed.length - raw.length} action(s) dropped above MAX_ACTIONS_PER_RUN (${MAX_ACTIONS_PER_RUN})`)
+    }
     for (const item of raw) {
       const validated = validateAction(item)
-      if ('refusal' in validated) rejected.push(validated.refusal)
-      else actions.push(validated.action)
+      if ('refusal' in validated) {
+        rejected.push(validated.refusal)
+        continue
+      }
+      if (validated.action.op === 'delete' && deps.config.requireConfirmation) {
+        const missing = findUnconfirmedIds(capture.userTexts, [validated.action.id])
+        if (missing.length > 0) {
+          rejected.push(`delete ${validated.action.id}: not confirmed in the current user message`)
+          continue
+        }
+      }
+      actions.push(validated.action)
     }
     if (rejected.length > 0) deps.warn(`consolidator proposed ${rejected.length} invalid action(s): ${rejected.join('; ')}`)
 
@@ -608,13 +631,20 @@ async function consolidateChild(
     if (startSignal.aborted) {
       return { ran: false, reason: 'consolidation cancelled', applied: [], rejected: [] }
     }
-    if (/not registered|UNSUPPORTED_CAPABILITY|reserved child ids|cannot be narrowed|no tools\.restrict/i.test(detail)) {
-      deps.onChildUnavailable?.(detail)
+    if (error instanceof ChildRunError) {
+      const applied = error.revisionAfter !== error.revisionBefore
+        ? [`child store moved: ${error.revisionBefore}→${error.revisionAfter} revision`]
+        : []
+      if (applied.length > 0) deps.log(`consolidated partially by child agent (${reason}): ${applied[0]}`)
+      deps.warn(`child consolidation failed after publication: ${detail}`)
+      return { ran: true, reason, applied, rejected: [`child failed after publication: ${detail}`] }
     }
+    const unavailable = error instanceof ChildUnavailableError
+      || (error instanceof ChildStartError && error.unavailable)
+    if (unavailable) deps.onChildUnavailable?.(detail)
     deps.warn(`child consolidation failed: ${detail}`)
-    // A host can expose the subagent service while the configured provider is
-    // absent, not local, or unable to start (e.g. a legacy `in-process`
-    // setting). The direct model path needs no subagent and still consolidates.
+    // Only a failure before publication may fall back to the tool-less direct
+    // path; a published child may already have applied changes.
     if (deps.llm !== undefined && deps.model !== undefined) {
       deps.log(`consolidation child unavailable (${detail}); using the direct model path`)
       return await consolidateDirect(deps, capture, reason, decision, turnSignal)

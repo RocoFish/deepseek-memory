@@ -7,9 +7,11 @@ on:
 
 jobs:
   check:
-    # The test suite is calibrated on Windows: the user-tier resolution tests in
-    # tests/home.test.ts assert Windows path shapes, so they fail on Linux runners.
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 

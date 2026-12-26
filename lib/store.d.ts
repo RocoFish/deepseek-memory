@@ -72,7 +72,7 @@ export interface MemoryEntry {
     /** Last modification time, epoch milliseconds. */
     readonly updatedAt: number;
     /** How the entry last changed, for audit and for the UI. */
-    readonly origin: 'user' | 'assistant' | 'consolidator';
+    readonly origin: 'user' | 'assistant' | 'consolidator' | 'import';
     /** The session that produced the entry, when known. */
     readonly sourceSession?: string;
 }
@@ -171,7 +171,7 @@ export declare class MemoryStore {
     get updatedAt(): number;
     /** Number of stored entries, including superseded and archived cards. */
     get size(): number;
-    /** Number of live (active or disputed) entries, the count the entry cap binds. */
+    /** Number of live (active or disputed, non-staged) entries, the count the entry cap binds. */
     get liveCount(): number;
     /** Live cards above the configured ceiling; non-zero only in recovery mode. */
     get liveOverflow(): number;
@@ -223,6 +223,7 @@ export declare class MemoryStore {
         entry: MemoryEntry;
         created: boolean;
         restored: boolean;
+        updated: boolean;
     };
     /**
      * Replace one entry's text and tags, keeping its identity and creation time.

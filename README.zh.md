@@ -37,7 +37,7 @@
 | 部件 | 行为 |
 | --- | --- |
 | **两层记忆** | `user`（`$DSH_HOME/memory/`）记“这个人是谁”；`project`（`<cwd>/.dsh-memory/`）记这个仓库的约定与决策。 |
-| **工具** | `memory_add`、`memory_update`、`memory_delete`、`memory_list`、`memory_search`、`memory_status`，以及用于裁决冲突、回滚和带库出行的 `memory_conflicts`、`memory_arbitrate`、`memory_snapshot`、`memory_restore`、`memory_export`。`memory_add` 支持可选 `subject` 与 `key`（`memory_update` 也可改两者），同 `(subject, key)` 的卡片参与冲突裁决；`tier: "auto"` 在可用时优先落到 user 层；`memory_list` 显示每张卡的户籍、状态和 `confidence/origin/source`；`memory_status` 报告作用域越界、超限恢复状态以及仍占额度但不注入的活卡，但不替你处理。 |
+| **工具** | `memory_add`、`memory_update`、`memory_delete`、`memory_list`、`memory_search`、`memory_status`，以及用于裁决冲突、回滚、带库出行和从已校验导出目录导入暂存区的 `memory_conflicts`、`memory_arbitrate`、`memory_snapshot`、`memory_restore`、`memory_import`、`memory_export`。`memory_add` 支持可选 `subject` 与 `key`（`memory_update` 也可改两者），同 `(subject, key)` 的卡片参与冲突裁决；`tier: "auto"` 在可用时优先落到 user 层；`memory_list` 显示每张卡的户籍、状态和 `confidence/origin/source`；`memory_status` 报告作用域越界、超限恢复状态以及仍占额度但不注入的活卡，但不替你处理。 |
 | **注入** | 一个 `systemPrompt` 区段，其 `text` 是**每次装配时求值的 provider**。不往会话历史里写任何东西。 |
 | **轮末整理** | 由一个**受限 child agent** 只通过记忆工具审阅刚结束的那一轮。 |
 | **明文存储** | 库是可读 JSON，可手改、可 git diff；每次改动保留上一版。 |
@@ -85,7 +85,7 @@ dsh plugin --profile web add github:RocoFish/deepseek-memory
 | 宿主 | 整理路径 |
 | --- | --- |
 | DSH 0.3.x（`startActivation()` + 串行 `agent/created` 事件） | 设计上的**受限 child agent** 路径：插件通过 `startActivation()` 以调用方交付方式启动本地 child，并在 `agent/created` 阶段把它的继承工具收窄为 `memory_*`、用 child 作用域的 persona 遮蔽部署 persona；配置的 provider 必须是本地（`continuable: true`）provider。 |
-| 旧版 0.2 主机（仍提供逐请求 `toolFilter`/`persona` 的 `start()`） | 兼容保留的受限 child 路径。 |
+| 没有 `startActivation()` 的旧版 0.2 主机 | 不启动带工具的 child，统一使用无工具直连模型退化路径。 |
 | 不可用的本地 provider/入口，或任一记忆工具注册失败 | **失败关闭的退化路径**：无工具的直接模型调用，并在加载时告警一次；仍需已配置的 `consolidationRouteProvider`/`consolidationRouteModel`，或会话已学到的模型路由；两者都没有时明确告警并跳过。这是刻意设计而非报错——见[整理是怎么工作的](#整理是怎么工作的)。 |
 
 如果 DSH 升级后插件管理器把本插件报告为“不兼容 / 异常”，请更新插件而不是
@@ -119,11 +119,12 @@ dsh plugin --profile web add github:RocoFish/deepseek-memory
 | `project` | `true` | 启用项目级记忆层。 |
 | `maxEntries` | `50` | 每层最大条数。 |
 | `maxEntryChars` | `500` | 每条最大字符数。 |
-| `injectChars` | `4000` | 完整注入区段的最大 Unicode 码点数（含头部、包装、条目、省略提示和闭合标签）；两层竞争时用户记忆保留保底份额。 |
+| `injectChars` | `8000` | 完整注入区段的最大 Unicode 码点数（含头部、包装、条目、省略提示和闭合标签）；两层竞争时用户记忆保留保底份额。 |
 | `tools` | `true` | 注册记忆工具。 |
 | `consolidation` | `gated` | `off`、`gated` 或 `always`。 |
 | `minTurnsBetweenRuns` | `1` | 同一会话两次整理之间的最小已结束轮数。 |
 | `keepHistory` | `true` | 在 `history/` 里保留上一版。 |
+| `requireConfirmation` | `true` | 破坏性操作（`memory_delete`、`memory_restore apply`、`memory_arbitrate`、整理器删除提案）要求当前用户消息里出现目标卡片 id。 |
 | `consolidationSubagentProvider` | `spawn` | 整理 **child** 运行的 subagent provider 名（DSH 0.3 的本地进程内 spawn provider 默认注册为 `spawn`）。注意这是 provider **名**，不是模型路由。 |
 | `consolidationRouteProvider` | — | **退化路径**的 provider 路由，仅在没挂 subagent provider 时使用；省略则复用会话自己记录的路由。 |
 | `consolidationRouteModel` | — | 与上面配对使用的模型 id。 |
@@ -206,6 +207,9 @@ subagent 的部署也能整理。
   或超过 5 分钟上限的锁会在确认原始字节未变后回收，释放时只删除仍带本次 token 的锁。锁内会重新校验路径、比较磁盘文件与已加载状态、在全新工作
   store 上执行修改、用严格 loader 和文件字节上限校验序列化结果、写 history，再用唯一
   临时文件原子 rename；只有 rename 成功后才更新缓存，中断的写入不会留下半个文件。
+- **破坏性操作需要明确确认**。默认开启 `requireConfirmation`：`memory_delete`、
+  `memory_restore apply`、`memory_arbitrate` 以及整理器的删除提案要求当前用户消息
+  中以完整 token 出现每个目标卡片 id；没有会话确认信息时失败关闭且不触碰存储。
 - **拒绝丢失更新与手动编辑**。如果本会话加载之后另一个进程提交过同一层，或者文件
   原始字节在插件之外发生变化（包括保留 `revision` 不变的手动编辑、文件被删除或外部
   新建文件），写入都会以 `MEMORY_STORE_CONFLICT` 被拒绝，并逐字节保留磁盘上的文件。
@@ -230,6 +234,8 @@ subagent 的部署也能整理。
   省略 `dest` 时创建新的时间戳目录；显式 `dest` 必须位于该根内、路径中没有符号链接
   组件，且为空或尚不存在。文件用独占创建（`wx`），不跟随目标目录内的符号链接；
   `verify` 校验 MANIFEST 路径防止穿越。个人记忆默认排除（`include_user: false`）。
+  自动命名的导出目录位于 `<user-tier>/snapshots/exports` 并保留最新 20 个；显式 dest
+  不会被自动清理。
 - **一切有界**。条目数、条目大小、标签数/长度、id 长度、`supersedes` 数量与单项
   长度、`sourceSession` 长度、单次请求注入字符数、单次整理改动数、history 备份
   （每层 20 个 / 5 MiB）、整理墙钟上限，全部有硬顶；资源型配置项钳制到这些硬顶，
@@ -329,12 +335,16 @@ confidence、再按新旧裁决——败者以 **shadowed** 身份留在库里�
   任意 topic 卡通常不会进入 prompt，所以确认导入一律进永远可见的 scope），必要时跨层
   搬移。每个动作执行前都会先给整个库打一份 pre-op 快照。
 - `memory_snapshot` / `memory_restore`——可命名的整库还原点。快照拍的是**磁盘上的
-  真身**，启用用户层时存放在用户层（`$DSH_HOME/memory/snapshots/`），否则退回项目层，
-  但绝不落进项目仓库内部。保留
-  策略：pre-op 留最新 20 份、每日 7 份、每周 4 份、pre-restore 10 份；当天/当周
-  的首次会话会自动补每日/每周快照。恢复**必须先预览**：差异按 `added`、`removed`、
-  `modified`、`conflicts` 四类分桶——冲突指当前侧在快照**之后**又改过的卡——apply
-  只写明确勾选的项，落盘前先把当前库备份为 `pre-restore`。
+  真身**，只存放在用户层（`$DSH_HOME/memory/snapshots/`）；用户层不可用时快照和导出
+  直接禁用，绝不回退到项目仓库。保留策略：pre-op 留最新 20 份、每日 7 份、每周 4 份、
+  pre-restore 10 份、manual 50 份；当天/当周的首次会话会自动补每日/每周快照。恢复
+  **必须先预览**：差异按 `added`、`removed`、`modified`、`conflicts` 四类分桶——冲突
+  指当前侧在快照**之后**又改过的卡——apply 只写明确勾选的项，落盘前先把当前库备份为
+  `pre-restore`。恢复进来的卡 confidence 最高为 `high`，并标记
+  `source/origin: import`，不能借快照伪造 `user-confirmed`。
+- `memory_import`——从已通过 MANIFEST 校验的导出目录导入到用户层 `imported` 暂存态；
+  暂存卡不进入提示词、不占 live 额度，必须经 `memory_arbitrate confirm-import` 才生效，
+  且绝不覆盖已有卡。
 - `memory_export`——把库带在身上。只在 `<snapshots>/exports` 下的新目录或空目录
   写入，不跟随符号链接、不覆盖文件；`include_user` 默认 `false`，个人记忆只有显式
   要求时才导出。一卡一 Markdown + YAML frontmatter，附一份人打开就能懂的
@@ -477,7 +487,7 @@ ERR_MODULE_NOT_FOUND: Cannot find package '@deepseek-ai/schemastery'
 | 顾虑 | 回应 |
 | --- | --- |
 | **会不会污染我的项目？** | 不会。存储是你自己目录下的纯 JSON——可手改、可 `git diff`。项目层在 `<cwd>/.dsh-memory/`，不想共享就加进 `.gitignore`。 |
-| **注入要花多少？** | 单次请求最多注入 `injectChars` 个字符的记忆文本（默认 **4000**），英文文本约合 ~1k token，路径上没有 embedding 或检索调用。中文文本每 token 容纳的字符更少，同样的字符预算会花更多 token。 |
+| **注入要花多少？** | 单次请求最多注入 `injectChars` 个字符的记忆文本（默认 **8000**），路径上没有 embedding 或检索调用。中文文本每 token 容纳的字符更少，同样的字符预算会花更多 token；`memory_status` 会报告被预算省略的卡片数。 |
 | **可逆吗？** | 可逆。`memory_delete` 可删任意条目；`keepHistory`（默认开）让每次改动在 `history/` 留上一版，每层上限 20 个文件 / 5 MiB；卸载插件后剩下的只是普通文件。 |
 | **库会无限增长吗？** | 不会。条目数、条目大小、标签数/长度、注入字符数、单次改动数、history 全部有硬顶——见[安全模型](#安全模型)。整理器过于积极时也被同一组上限压住。 |
 

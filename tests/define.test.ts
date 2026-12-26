@@ -117,6 +117,7 @@ test('every memory tool compiles to a parameter root with the SDK-expected key s
     memory_arbitrate: ['action', 'ids'],
     memory_snapshot: ['action'],
     memory_restore: ['snapshot', 'action'],
+    memory_import: ['source'],
     memory_export: ['format'],
   }
   assert.deepEqual(

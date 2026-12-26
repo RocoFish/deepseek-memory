@@ -42,7 +42,7 @@ instructions, no "as I said before".
 | Piece | Behaviour |
 | --- | --- |
 | **Two tiers** | `user` (`$DSH_HOME/memory/`) for who the person is; `project` (`<cwd>/.dsh-memory/`) for this repository's conventions and decisions. |
-| **Tools** | `memory_add`, `memory_update`, `memory_delete`, `memory_list`, `memory_search`, `memory_status`, plus `memory_conflicts`, `memory_arbitrate`, `memory_snapshot`, `memory_restore`, `memory_export` for ruling on conflicts, rolling back, and taking the library with you. `memory_add` takes optional `subject` and `key` (and `memory_update` can change both); cards sharing `(subject, key)` compete in conflict resolution. `tier: "auto"` prefers the user tier when available. `memory_list` shows each card's registration, status, and `confidence/origin/source`; `memory_status` reports scope violations, over-limit recovery state, and non-injectable live cards that still count toward quota without acting on them. |
+| **Tools** | `memory_add`, `memory_update`, `memory_delete`, `memory_list`, `memory_search`, `memory_status`, plus `memory_conflicts`, `memory_arbitrate`, `memory_snapshot`, `memory_restore`, `memory_import`, `memory_export` for ruling on conflicts, rolling back, taking the library with you, and importing verified exports into a confirmation staging scope. `memory_add` takes optional `subject` and `key` (and `memory_update` can change both); cards sharing `(subject, key)` compete in conflict resolution. `tier: "auto"` prefers the user tier when available. `memory_list` shows each card's registration, status, and `confidence/origin/source`; `memory_status` reports scope violations, over-limit recovery state, and non-injectable live cards that still count toward quota without acting on them. |
 | **Injection** | A `systemPrompt` section whose text is a *provider*, so it is recomputed at every assembly. Nothing is written into session history. |
 | **After-turn consolidation** | A restricted child agent reviews the closed turn through the memory tools alone. |
 | **Plain files** | The store is readable JSON, hand-editable, diffable in git, and every mutation keeps the previous revision. |
@@ -97,7 +97,7 @@ Which consolidation path runs is decided at runtime by probing the host
 | Host | Consolidation path |
 | --- | --- |
 | DSH 0.3.x (`startActivation()` plus the serial `agent/created` event) | The restricted **child agent** path, as designed: the plugin starts a local child with `startActivation()` and caller delivery, then narrows it during `agent/created` via a child-scoped `tools.restrict({ allow: [memory_*] })` and a child-scoped persona section that shadows the deployment persona. The configured provider must be local (`continuable: true`). |
-| Legacy 0.2 hosts (still exposing `start()` with per-request `toolFilter`/`persona`) | The restricted child path kept for backward compatibility. |
+| Legacy 0.2 hosts without `startActivation()` | No tool-bearing child is started; they use the tool-less direct model fallback. |
 | No usable local provider/start entry point, or any memory tool failed to register | **Fail-closed fallback**: a direct model call with no tools, plus one load-time warning. This requires a configured `consolidationRouteProvider` + `consolidationRouteModel` or a model route learned from the session's request events; without one, consolidation is skipped with an explicit warning. This is by design, not an error — see [How consolidation works](#how-consolidation-works). |
 
 If the plugin manager reports the plugin as "incompatible" after a DSH upgrade,
@@ -136,11 +136,12 @@ Every key can be overridden in a profile's `cordis.patch.yml` by targeting the
 | `project` | `true` | Enable the project-level tier. |
 | `maxEntries` | `50` | Maximum entries per tier. |
 | `maxEntryChars` | `500` | Maximum characters per entry. |
-| `injectChars` | `4000` | Maximum Unicode code points of the complete injected section (header, wrappers, entries, omission note, closing tag). When both tiers compete, user memory keeps a reserved share. |
+| `injectChars` | `8000` | Maximum Unicode code points of the complete injected section (header, wrappers, entries, omission note, closing tag). When both tiers compete, user memory keeps a reserved share. |
 | `tools` | `true` | Register the memory tools. |
 | `consolidation` | `gated` | `off`, `gated`, or `always`. |
 | `minTurnsBetweenRuns` | `1` | Minimum closed turns between consolidator runs in one session. |
 | `keepHistory` | `true` | Keep the previous revision of each store in `history/`. |
+| `requireConfirmation` | `true` | Require the target card id to appear in the current user message before destructive operations (`memory_delete`, `memory_restore apply`, `memory_arbitrate`, consolidator deletes). |
 | `consolidationSubagentProvider` | `spawn` | Registered subagent provider the consolidator **child** runs on (the DSH 0.3 in-process spawn provider registers as `spawn` by default). A provider *name*, not a model route. |
 | `consolidationRouteProvider` | — | Provider route for the **fallback** path, used only when no subagent provider is mounted. Omit to reuse the session's own logged route. |
 | `consolidationRouteModel` | — | Model id paired with `consolidationRouteProvider`. |
@@ -254,6 +255,11 @@ The guarantees that hold on `main`:
   history, and atomically renames a unique temp file. The cache is updated only
   after the rename succeeds, and an interrupted write never leaves a half-written
   file.
+- **Destructive actions need explicit confirmation.** With
+  `requireConfirmation` enabled (default), `memory_delete`, `memory_restore`
+  apply, `memory_arbitrate`, and consolidator delete proposals require every
+  target card id to appear as a token in the current user message. Calls without
+  a resolved session or confirmation fail closed without touching the store.
 - **Lost updates and manual edits refused.** If another process committed the
   tier after this session loaded it, or the file's exact bytes changed outside
   the plugin (including a hand edit that left `revision` untouched, a deletion,
@@ -316,7 +322,8 @@ The guarantees that hold on `main`:
 - **No per-turn user-confirmation step.** The consolidator is designed to run
   headless; interrupting the user after every turn to approve a fact about
   themselves is the failure mode this plugin exists to remove. Explicit
-  `memory_arbitrate` rulings remain the path that grants `user-confirmed` trust.
+  `memory_arbitrate` rulings remain the path that grants `user-confirmed` trust,
+  and destructive operations are gated by `requireConfirmation` (default on).
 - **No fact-verification.** The store records what the conversation said, with
   `origin` attribution, not what is true. A confident falsehood consolidated into
   memory is bounded in blast radius (small, curated, visible in `memory_list`,
@@ -419,27 +426,35 @@ suggests — it never silently rewrites a card, and no ruling deletes one.
   cards always go to an always-visible scope. Every action snapshots the whole
   library first.
 - `memory_snapshot` / `memory_restore` — named, restorable points-in-time of
-  the whole library. Snapshots capture on-disk truth and live in the user tier
-  (`$DSH_HOME/memory/snapshots/`) when it is enabled, with the project tier as a
-  fallback, never inside the project repository itself.
-  Retention keeps the newest pre-op x20, daily x7, weekly x4, and pre-restore
-  x10; the first session of a day or week writes its snapshot automatically.
-  Restore is preview-first: the diff sorts every change into `added`, `removed`,
-  `modified`, or `conflicts` — a conflict being a card the current side edited
-  *after* the snapshot was taken — and apply writes only the explicitly
-  confirmed selections, backing the current library up as `pre-restore` before
-  anything lands.
+  the whole library. Snapshots capture on-disk truth and live only in the user
+  tier (`$DSH_HOME/memory/snapshots/`); snapshots and exports are disabled when
+  the user tier is unavailable, never falling back into a project repository.
+  Retention keeps the newest pre-op x20, daily x7, weekly x4, pre-restore x10,
+  and manual x50; the first session of a day or week writes its snapshot
+  automatically. Restore is preview-first: the diff sorts every change into
+  `added`, `removed`, `modified`, or `conflicts` — a conflict being a card the
+  current side edited *after* the snapshot was taken — and apply writes only the
+  explicitly confirmed selections, backing the current library up as
+  `pre-restore` before anything lands. Restored cards are capped at `high`
+  confidence and marked `source/origin: import`, so a snapshot cannot forge a
+  `user-confirmed` card.
+- `memory_import` — import a verified export directory into the user-tier
+  `imported` staging scope. Manifest verification is mandatory; staging cards
+  never enter prompts or counts until `memory_arbitrate confirm-import` activates
+  them. Existing cards are never overwritten.
 - `memory_export` — take the library with you. One Markdown file per card with
   YAML frontmatter plus an `INDEX.md` a human can open cold (`markdown`); a
   one-card-per-line JSONL stream for diffing and machine recovery (`jsonl`); or
   the full bundle zipped (`zip`). It writes only a fresh or empty directory
   inside `<snapshots>/exports`, with no symlink following and no overwrites.
   `include_user` defaults to `false`, so personal memory leaves the machine only
-  when requested explicitly. `MANIFEST.json` signs every file with SHA-256 and
-  byte count; credential-shaped strings — tokens, PATs, private keys — are
-  masked and counted by kind rather than exported raw; and `format: "verify"`
-  re-checks an export later inside the same root, naming any missing, tampered,
-  unsafe, or size-mismatched file and flagging an incomplete directory scan.
+  when requested explicitly. Auto-named exports are pruned to the newest 20
+  under `<user-tier>/snapshots/exports`; explicit dests are left alone.
+  `MANIFEST.json` signs every file with SHA-256 and byte count; credential-shaped
+  strings — tokens, PATs, private keys — are masked and counted by kind rather
+  than exported raw; and `format: "verify"` re-checks an export later inside the
+  same root, naming any missing, tampered, unsafe, or size-mismatched file and
+  flagging an incomplete directory scan.
 
 ## Design notes
 
@@ -604,7 +619,7 @@ hook and no SDK on the module graph.
 | Concern | Answer |
 | --- | --- |
 | **Will it pollute my project?** | No. The store is plain JSON in directories you own — hand-editable, `git diff`-able. The project tier lives in `<cwd>/.dsh-memory/`; add it to `.gitignore` if you don't want to share it. |
-| **What does injection cost?** | At most `injectChars` characters of memory text (default **4000**) enter one request — on the order of ~1k tokens for English text, with no embedding or retrieval call on the path. CJK text packs fewer characters per token, so the same character budget costs more tokens. |
+| **What does injection cost?** | At most `injectChars` characters of memory text (default **8000**) enter one request — with no embedding or retrieval call on the path. CJK text packs fewer characters per token, so the same character budget costs more tokens. `memory_status` reports cards omitted by the budget. |
 | **Is it reversible?** | Yes. `memory_delete` removes any entry; with `keepHistory` (default on) every mutation keeps the previous revision under `history/`, capped per tier at 20 files / 5 MiB; uninstalling the plugin leaves only plain files. |
 | **Can the store grow without bound?** | No. Entry count, entry size, tag count/length, injected characters, per-run changes, and history are all hard-ceilinged — see [Security model](#security-model). An over-eager consolidator is bounded by the same ceilings. |
 

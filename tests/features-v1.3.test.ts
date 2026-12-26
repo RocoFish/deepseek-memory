@@ -57,7 +57,7 @@ test('model writes are assistant-high, and updates reset previously user-confirm
   } finally { box.cleanup() }
 })
 
-test('consolidator text edits downgrade a user-confirmed card to medium/assistant', async () => {
+test('consolidator text edits cannot rewrite a user-confirmed card', async () => {
   const box = sandbox()
   try {
     const added = await box.runtime.commitMutation('user', undefined, store =>
@@ -69,16 +69,18 @@ test('consolidator text edits downgrade a user-confirmed card to medium/assistan
       origin: 'user',
       now: 2,
     }))
-    await box.runtime.commitMutation('user', undefined, store => store.update({
-      id: added.result.entry.id,
-      text: 'User uses pnpm.',
-      origin: 'consolidator',
-      now: 3,
-    }))
+    await assert.rejects(
+      () => box.runtime.commitMutation('user', undefined, store => store.update({
+        id: added.result.entry.id,
+        text: 'User uses pnpm.',
+        origin: 'consolidator',
+        now: 3,
+      })),
+      (error: unknown) => error instanceof MemoryError && error.code === 'MEMORY_PROTECTED_ENTRY',
+    )
     const entry = box.runtime.store('user').entries()[0]!
-    assert.equal(entry.text, 'User uses pnpm.')
-    assert.equal(entry.confidence, 'medium')
-    assert.equal(entry.source, 'assistant')
+    assert.equal(entry.text, 'User uses npm.')
+    assert.equal(entry.confidence, 'user-confirmed')
   } finally { box.cleanup() }
 })
 

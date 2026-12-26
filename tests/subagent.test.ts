@@ -7,7 +7,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -23,7 +23,6 @@ import {
   type ChildRegistry,
   type SubagentConsolidator,
   type SubagentRunLike,
-  type SubagentStartLike,
 } from '../src/subagent.ts'
 import { MemoryRuntime } from '../src/runtime.ts'
 import { createMemoryTools } from '../src/tools.ts'
@@ -48,28 +47,16 @@ function fakeActivationSubagents(
   }
 }
 
-/** A fake legacy DSH 0.2 subagent service that records the start requests. */
-function fakeLegacySubagents(behaviour: (request: SubagentStartLike) => Promise<SubagentRunLike>) {
-  const calls: { name: string; request: SubagentStartLike }[] = []
-  return {
-    calls,
-    service: {
-      async start(name: string, request: SubagentStartLike): Promise<SubagentRunLike> {
-        calls.push({ name, request })
-        return behaviour(request)
-      },
-    } satisfies SubagentConsolidator,
-  }
-}
-
 /** A test child-id registry that records reservations and whether they were released. */
 function testRegistry() {
   const reservations: {
     readonly id: string
     narrowed: boolean
+    canceled: boolean
     released: boolean
     markNarrowed(): void
     isNarrowed(): boolean
+    cancel(): void
     release(): void
   }[] = []
   const registry: ChildRegistry = {
@@ -77,9 +64,11 @@ function testRegistry() {
       const record = {
         id: `child-${reservations.length + 1}`,
         narrowed: false,
+        canceled: false,
         released: false,
         markNarrowed() { record.narrowed = true },
         isNarrowed() { return record.narrowed },
+        cancel() { record.canceled = true },
         release() { record.released = true },
       }
       reservations.push(record)
@@ -208,26 +197,20 @@ test('the agent/created narrowing restricts inherited tools to memory and shadow
   assert.throws(() => narrowConsolidatorChild({ id: 'x', ctx: { get: () => ({ restrict: () => {} }) } }), /systemPrompt\.section/)
 })
 
-test('the legacy DSH 0.2 start path still sends per-request narrowing', async () => {
+test('a legacy-only 0.2 service is not used for the tool-bearing child path', async () => {
   const box = sandbox()
   try {
-    const fake = fakeLegacySubagents(async () => runReturning({ stopReason: 'completed' }).handle)
-    await runChildConsolidation(deps(box.runtime, fake.service), {
-      parent,
-      transcript: 'user: 我们约定构建用 tsc',
-      signal: new AbortController().signal,
-      maxMutations: MAX_MUTATIONS,
-    })
-
-    assert.equal(fake.calls.length, 1)
-    const { name, request } = fake.calls[0]!
-    assert.equal(name, 'spawn')
-    assert.deepEqual(request.toolFilter, { allow: [...MEMORY_TOOL_NAMES] })
-    assert.equal(request.persona, CONSOLIDATOR_PERSONA)
-    assert.deepEqual(request.outputSchema, CONSOLIDATION_OUTPUT_SCHEMA)
-    const promptText = (request.prompt as { type: string; text: string }[])[0]!.text
-    assert.match(promptText, /Current memory/)
-    assert.match(promptText, /我们约定构建用 tsc/)
+    const strictService = { start: async () => runReturning({ stopReason: 'completed' }).handle } as unknown as SubagentConsolidator
+    assert.equal(canNarrowChildren(strictService), false)
+    await assert.rejects(
+      runChildConsolidation(deps(box.runtime, strictService), {
+        parent,
+        transcript: 'user: 我们约定构建用 tsc',
+        signal: new AbortController().signal,
+        maxMutations: MAX_MUTATIONS,
+      }),
+      /startActivation/,
+    )
   } finally { box.cleanup() }
 })
 
@@ -359,6 +342,75 @@ test('a non-completed child surfaces its diagnostic and is not treated as succes
   } finally { box.cleanup() }
 })
 
+test('a child start that never resolves times out and cancels its reservation', async () => {
+  const box = sandbox()
+  try {
+    const { registry, reservations } = testRegistry()
+    const service = {
+      startActivation: () => new Promise<SubagentRunLike>(() => {}),
+    } satisfies SubagentConsolidator
+    const started = Date.now()
+    await assert.rejects(
+      () => runChildConsolidation(deps(box.runtime, service), {
+        parent,
+        transcript: 'x',
+        signal: new AbortController().signal,
+        maxMutations: MAX_MUTATIONS,
+        timeoutMs: 50,
+        registry,
+      }),
+      /timed out or was cancelled/,
+    )
+    assert.ok(Date.now() - started < 1_000, 'start timeout must settle promptly')
+    assert.equal(reservations[0]?.canceled, true)
+  } finally { box.cleanup() }
+})
+
+test('the child prompt redacts credentials already present in a store file', async () => {
+  const box = sandbox()
+  try {
+    const dir = join(box.root, 'project', '.dsh-memory')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'memory.json'), JSON.stringify({
+      format: 2,
+      tier: 'project',
+      revision: 1,
+      updatedAt: 1,
+      entries: [{
+        id: 'leak0001',
+        scope: 'project',
+        subject: 'project',
+        key: 'leak0001',
+        text: 'deploy token ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789',
+        status: 'active',
+        confidence: 'high',
+        source: 'assistant',
+        supersedes: [],
+        tags: [],
+        createdAt: 1,
+        updatedAt: 1,
+        origin: 'consolidator',
+      }],
+    }))
+    const { registry, reservations } = testRegistry()
+    const fake = fakeActivationSubagents(
+      async () => runReturning({ stopReason: 'completed' }).handle,
+      () => { reservations.at(-1)!.markNarrowed() },
+    )
+    await runChildConsolidation(deps(box.runtime, fake.service), {
+      parent,
+      transcript: 'x',
+      signal: new AbortController().signal,
+      maxMutations: MAX_MUTATIONS,
+      registry,
+    })
+    const request = fake.calls[0]!
+    const promptText = (request.prompt as { type: string; text: string }[])[0]!.text
+    assert.match(promptText, /\[REDACTED:github-token\]/)
+    assert.doesNotMatch(promptText, /ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789/)
+  } finally { box.cleanup() }
+})
+
 test('the output schema is a valid object-rooted schema and the allow list is exact', () => {
   assert.equal(CONSOLIDATION_OUTPUT_SCHEMA['type'], 'object')
   assert.deepEqual(CONSOLIDATION_OUTPUT_SCHEMA['required'], ['summary', 'changed'])
@@ -367,14 +419,14 @@ test('the output schema is a valid object-rooted schema and the allow list is ex
   assert.ok(MEMORY_TOOL_NAMES.every(tool => tool.startsWith('memory_')))
 })
 
-test('child-path eligibility reflects whether the host offers a start entry point', () => {
+test('child-path eligibility requires the DSH 0.3 startActivation entry point', () => {
   assert.equal(canNarrowChildren({ startActivation: async () => runReturning({ stopReason: 'completed' }).handle }), true)
-  assert.equal(canNarrowChildren({ start: async () => runReturning({ stopReason: 'completed' }).handle }), true)
+  assert.equal(canNarrowChildren({ start: async () => runReturning({ stopReason: 'completed' }).handle } as unknown as SubagentConsolidator), false)
   assert.equal(canNarrowChildren({}), false)
   assert.equal(canNarrowChildren(undefined), false)
 })
 
-test('runChildConsolidation refuses a host with neither startActivation nor start', async () => {
+test('runChildConsolidation refuses a host without startActivation', async () => {
   const box = sandbox()
   try {
     await assert.rejects(
@@ -384,7 +436,7 @@ test('runChildConsolidation refuses a host with neither startActivation nor star
         signal: new AbortController().signal,
         maxMutations: MAX_MUTATIONS,
       }),
-      /cannot start a narrowed child/,
+      /startActivation/,
     )
   } finally { box.cleanup() }
 })

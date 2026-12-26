@@ -50,8 +50,11 @@ export const SNAPSHOT_RETENTION: Readonly<Record<SnapshotKind, number>> = {
   'pre-restore': 10,
   daily: 7,
   weekly: 4,
-  manual: Number.POSITIVE_INFINITY,
+  manual: 50,
 }
+
+/** Automatic export directories kept inside the export root. */
+export const MAX_EXPORT_DIRS = 20
 
 /** One snapshot's payload: both tiers' store files, whole. */
 export interface SnapshotFile {
@@ -87,20 +90,26 @@ export interface SnapshotMeta {
 const SNAPSHOT_ID_PATTERN = /^(?:pre-op|pre-restore|daily|weekly|manual)-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[0-9a-f]{8}$/
 
 /**
- * The directory snapshots live in: the user tier's directory when the user
- * tier exists, otherwise the project tier's. Both capture targets stay
- * outside this directory, so a snapshot can never recursively contain itself.
+ * The directory snapshots live in: inside the user tier, never the project
+ * tier. Both capture targets stay outside this directory, so a snapshot can
+ * never recursively contain itself or leak into a shared repository.
  */
 export function snapshotBaseDir(runtime: MemoryRuntime, projectDir?: string | null): string {
-  const tiers = runtime.enabledTiers(projectDir)
-  const host = tiers.includes('user') ? 'user' : tiers.includes('project') ? 'project' : undefined
-  if (host === undefined) {
+  if (!runtime.enabledTiers(projectDir).includes('user')) {
     throw new MemoryError(
-      'snapshots need somewhere to live, but no memory tier is enabled in this deployment.',
-      'MEMORY_NO_TIER',
+      'snapshots and exports require the user memory tier so they never land inside a project repository. Enable the user tier (or configure a DSH home) and retry.',
+      'MEMORY_NO_USER_TIER',
     )
   }
-  return runtime.tierDir(host, projectDir)
+  return runtime.tierDir('user', projectDir)
+}
+
+/** Validate the snapshots directory and return the export root under it. */
+export function snapshotExportsRoot(runtime: MemoryRuntime, projectDir?: string | null): string {
+  const location = snapshotLocation(runtime, projectDir)
+  ensureSafeDirectory(location.dir, location.expectedDir, 'the snapshots directory')
+  const verified = snapshotLocation(runtime, projectDir)
+  return join(verified.resolvedDir, 'exports')
 }
 
 interface SnapshotLocation {
@@ -198,9 +207,13 @@ export function createSnapshot(
   trigger: string,
   now: number = Date.now(),
   projectDir?: string | null,
+  options: { allowEmpty?: boolean } = {},
 ): SnapshotMeta {
+  if (!isSnapshotKind(kind)) {
+    throw new MemoryError(`"${String(kind)}" is not a snapshot kind.`, 'MEMORY_SNAPSHOT_MALFORMED')
+  }
   const tiers = readCurrentStores(runtime, projectDir)
-  if (Object.keys(tiers).length === 0) {
+  if (Object.keys(tiers).length === 0 && options.allowEmpty !== true) {
     throw new MemoryError('there is no memory store on disk yet, so there is nothing to snapshot.', 'MEMORY_NOTHING_TO_SNAPSHOT')
   }
   const id = `${kind}-${new Date(now).toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`
@@ -268,7 +281,9 @@ export function listSnapshots(runtime: MemoryRuntime, projectDir?: string | null
       const resolvedFile = realpathSync(file)
       if (resolvedFile !== join(location.resolvedDir, name)) continue
       const parsed = JSON.parse(readFileSync(resolvedFile, 'utf8')) as Partial<SnapshotFile>
-      if (typeof parsed.id !== 'string' || parsed.id !== name.slice(0, -5)
+      const expectedId = name.slice(0, -5)
+      if (typeof parsed.id !== 'string' || parsed.id !== expectedId
+        || !SNAPSHOT_ID_PATTERN.test(parsed.id)
         || !isSnapshotKind(parsed.kind)
         || typeof parsed.trigger !== 'string'
         || typeof parsed.createdAt !== 'number' || !Number.isFinite(parsed.createdAt)) continue
@@ -375,6 +390,35 @@ export function pruneSnapshots(runtime: MemoryRuntime, projectDir?: string | nul
         removeSafeFile(meta.file, location.resolvedDir, 'a snapshot file')
       } catch { /* already gone or no longer safe */ }
     }
+  }
+}
+
+/** Prune old auto-named export directories, never explicit user destinations. */
+export function pruneExports(runtime: MemoryRuntime, projectDir?: string | null): void {
+  let root: string
+  try {
+    root = snapshotExportsRoot(runtime, projectDir)
+  } catch {
+    return
+  }
+  const rootStat = lstatSync(root, { throwIfNoEntry: false })
+  if (rootStat === undefined || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return
+  const resolvedRoot = realpathSync(root)
+  const autoPattern = /^export-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[0-9a-f]{8}$/
+  const dirs: string[] = []
+  for (const name of readdirSync(root)) {
+    if (!autoPattern.test(name)) continue
+    const path = join(root, name)
+    try {
+      const stat = lstatSync(path, { throwIfNoEntry: false })
+      if (stat === undefined || stat.isSymbolicLink() || !stat.isDirectory()) continue
+      if (realpathSync(path) !== join(resolvedRoot, name)) continue
+      dirs.push(name)
+    } catch { /* ignore races */ }
+  }
+  dirs.sort().reverse()
+  for (const name of dirs.slice(MAX_EXPORT_DIRS)) {
+    try { rmSync(join(root, name), { recursive: true, force: true }) } catch { /* best effort */ }
   }
 }
 

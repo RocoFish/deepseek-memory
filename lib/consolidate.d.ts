@@ -22,7 +22,7 @@ import type { LlmRuntime } from '@deepseek-ai/dsh-llm';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { MemoryConfig } from './config.ts';
 import { evaluateGate, type GateDecision } from './gate.ts';
-import type { MemoryRuntime } from './runtime.ts';
+import { type MemoryRuntime } from './runtime.ts';
 import { type MemoryTier } from './store.ts';
 import { type ChildRegistry, type SubagentConsolidator } from './subagent.ts';
 /** Hard cap on proposals applied from one run, so one bad run cannot rewrite a whole store. */
