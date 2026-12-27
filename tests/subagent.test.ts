@@ -11,6 +11,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SubagentActivationSpec } from '@deepseek-ai/dsh-subagent'
 import {
   canNarrowChildren,
@@ -29,7 +30,7 @@ import { createMemoryTools } from '../src/tools.ts'
 import type { MemoryConfig } from '../src/config.ts'
 import { configFixture } from './fixtures.ts'
 
-/** A fake DSH 0.3 subagent service that records the activation specs it was asked for. */
+/** A fake DSH 0.4 subagent service that records the activation specs it was asked for. */
 function fakeActivationSubagents(
   behaviour: (request: SubagentActivationSpec) => Promise<SubagentRunLike>,
   onStart?: (request: SubagentActivationSpec) => void,
@@ -79,15 +80,20 @@ function testRegistry() {
 }
 
 /** A run handle that settles with a given result and records disposal. */
-function runReturning(result: { stopReason: string; structured?: unknown; diagnostic?: string }) {
+function runReturning(result: { stopReason: string; output?: readonly ContentBlock[]; diagnostic?: string }) {
   let disposed = false
   return {
     handle: {
-      result: Promise.resolve(result),
+      result: Promise.resolve({ ...result, output: result.output ?? [] }),
       dispose: () => { disposed = true },
     } satisfies SubagentRunLike,
     wasDisposed: () => disposed,
   }
+}
+
+/** A DSH 0.4 child returns its receipt as final assistant text. */
+function receiptOutput(summary: string, changed: boolean): readonly ContentBlock[] {
+  return [{ type: 'text', text: JSON.stringify({ summary, changed }) }]
 }
 
 function sandbox(overrides: Partial<MemoryConfig> = {}) {
@@ -108,7 +114,7 @@ const deps = (runtime: MemoryRuntime, service: SubagentConsolidator) => ({
   warn: () => {},
 })
 
-test('a DSH 0.3 child starts via startActivation with a reserved child id and caller delivery', async () => {
+test('a DSH 0.4 child starts via startActivation with a reserved child id and caller delivery', async () => {
   const box = sandbox()
   try {
     const { registry, reservations } = testRegistry()
@@ -130,9 +136,10 @@ test('a DSH 0.3 child starts via startActivation with a reserved child id and ca
     assert.equal(request.delivery, 'caller', 'the result must return to the plugin, not to the user conversation')
     assert.equal(request.childId, reservations[0]!.id, 'the reserved id identifies this exact child')
     assert.equal(request.parent, parent)
-    assert.deepEqual(request.outputSchema, CONSOLIDATION_OUTPUT_SCHEMA)
-    // 0.3 removed per-request narrowing from the start request: the child is
+    // DSH 0.4 removed structured output and per-request narrowing from the
+    // start request: the receipt is final assistant text, and the child is
     // narrowed by the agent/created hook instead.
+    assert.equal('outputSchema' in request, false)
     assert.equal('toolFilter' in request, false)
     assert.equal('persona' in request, false)
     assert.equal(reservations[0]!.released, true, 'the reservation is forgotten once start settles')
@@ -197,7 +204,7 @@ test('the agent/created narrowing restricts inherited tools to memory and shadow
   assert.throws(() => narrowConsolidatorChild({ id: 'x', ctx: { get: () => ({ restrict: () => {} }) } }), /systemPrompt\.section/)
 })
 
-test('a legacy-only 0.2 service is not used for the tool-bearing child path', async () => {
+test('a legacy-only service is not used for the tool-bearing child path', async () => {
   const box = sandbox()
   try {
     const strictService = { start: async () => runReturning({ stopReason: 'completed' }).handle } as unknown as SubagentConsolidator
@@ -214,7 +221,7 @@ test('a legacy-only 0.2 service is not used for the tool-bearing child path', as
   } finally { box.cleanup() }
 })
 
-test('the child prompt carries the store and the turn, and asks for a structured receipt', async () => {
+test('the child prompt carries the store and the turn, and asks for a JSON text receipt', async () => {
   const box = sandbox()
   try {
     box.runtime.store('project').add({ text: 'the build uses tsc', origin: 'user', now: 1 })
@@ -232,12 +239,15 @@ test('the child prompt carries the store and the turn, and asks for a structured
     })
 
     const request = fake.calls[0]!
-    assert.deepEqual(request.outputSchema, CONSOLIDATION_OUTPUT_SCHEMA)
     assert.equal(request.parent, parent)
+    assert.equal('outputSchema' in request, false)
     const promptText = (request.prompt as { type: string; text: string }[])[0]!.text
     assert.match(promptText, /Current memory/)
     assert.match(promptText, /the build uses tsc/, 'the child must see the entries it may rewrite')
     assert.match(promptText, /我们约定构建用 tsc/, 'the child must see the turn it is judging')
+    assert.match(promptText, /"summary"/)
+    assert.match(CONSOLIDATOR_PERSONA, /"summary"/)
+    assert.match(CONSOLIDATOR_PERSONA, /"changed"/)
   } finally { box.cleanup() }
 })
 
@@ -267,6 +277,53 @@ test('a run is always disposed, even when it fails', async () => {
   } finally { box.cleanup() }
 })
 
+test('a JSON receipt is read from fenced final assistant text', async () => {
+  const box = sandbox()
+  try {
+    const { registry, reservations } = testRegistry()
+    const fake = fakeActivationSubagents(
+      async () => runReturning({
+        stopReason: 'completed',
+        output: [{ type: 'text', text: 'Done.\n```json\n{"summary":"fenced receipt","changed":true}\n```' }],
+      }).handle,
+      () => { reservations.at(-1)!.markNarrowed() },
+    )
+    const outcome = await runChildConsolidation(deps(box.runtime, fake.service), {
+      parent,
+      transcript: 'user: 记住我用 pnpm',
+      signal: new AbortController().signal,
+      maxMutations: MAX_MUTATIONS,
+      registry,
+    })
+    assert.equal(outcome.summary, 'fenced receipt')
+    assert.equal(outcome.claimedChange, true)
+  } finally { box.cleanup() }
+})
+
+test('unparseable final assistant text falls back without claiming a change', async () => {
+  const box = sandbox()
+  try {
+    const { registry, reservations } = testRegistry()
+    const fake = fakeActivationSubagents(
+      async () => runReturning({
+        stopReason: 'completed',
+        output: [{ type: 'text', text: 'I updated memory successfully.' }],
+      }).handle,
+      () => { reservations.at(-1)!.markNarrowed() },
+    )
+    const outcome = await runChildConsolidation(deps(box.runtime, fake.service), {
+      parent,
+      transcript: 'user: 记住我用 pnpm',
+      signal: new AbortController().signal,
+      maxMutations: MAX_MUTATIONS,
+      registry,
+    })
+    assert.equal(outcome.summary, 'I updated memory successfully.')
+    assert.equal(outcome.claimedChange, false)
+    assert.equal(outcome.changed, false)
+  } finally { box.cleanup() }
+})
+
 test('the plugin detects a change by revision, not by the child self-report', async () => {
   const box = sandbox()
   try {
@@ -275,7 +332,7 @@ test('the plugin detects a change by revision, not by the child self-report', as
     const fake = fakeActivationSubagents(
       async () => runReturning({
         stopReason: 'completed',
-        structured: { summary: 'added a preference', changed: true },
+        output: receiptOutput('added a preference', true),
       }).handle,
       () => { reservations.at(-1)!.markNarrowed() },
     )
@@ -301,7 +358,7 @@ test('a change the child really made through the store is observed', async () =>
     const fake = fakeActivationSubagents(
       async () => {
         await box.runtime.commitMutation('project', undefined, store => store.add({ text: 'the user prefers concise answers', origin: 'consolidator', now: 5 }))
-        return runReturning({ stopReason: 'completed', structured: { summary: 'added a preference', changed: true } }).handle
+        return runReturning({ stopReason: 'completed', output: receiptOutput('added a preference', true) }).handle
       },
       () => { reservations.at(-1)!.markNarrowed() },
     )
@@ -419,7 +476,7 @@ test('the output schema is a valid object-rooted schema and the allow list is ex
   assert.ok(MEMORY_TOOL_NAMES.every(tool => tool.startsWith('memory_')))
 })
 
-test('child-path eligibility requires the DSH 0.3 startActivation entry point', () => {
+test('child-path eligibility requires the DSH 0.4 startActivation entry point', () => {
   assert.equal(canNarrowChildren({ startActivation: async () => runReturning({ stopReason: 'completed' }).handle }), true)
   assert.equal(canNarrowChildren({ start: async () => runReturning({ stopReason: 'completed' }).handle } as unknown as SubagentConsolidator), false)
   assert.equal(canNarrowChildren({}), false)
@@ -479,7 +536,7 @@ test('one child run is capped at the mutation budget, and the cap lifts when the
         () => add.execute({ text: 'one change too many', tier: 'project' }, exec),
         (error: unknown) => error instanceof Error && 'code' in error && (error as { code: string }).code === 'MEMORY_RUN_BUDGET_EXHAUSTED',
       )
-      return runReturning({ stopReason: 'completed', structured: { summary: 'hit the cap', changed: true } }).handle
+      return runReturning({ stopReason: 'completed', output: receiptOutput('hit the cap', true) }).handle
     }, () => { reservations.at(-1)!.markNarrowed() })
 
     const outcome = await runChildConsolidation(deps(box.runtime, fake.service), {
@@ -498,7 +555,7 @@ test('one child run is capped at the mutation budget, and the cap lifts when the
   } finally { box.cleanup() }
 })
 
-test('the DSH 0.3 path refuses to start without a child-id registry', async () => {
+test('the DSH 0.4 path refuses to start without a child-id registry', async () => {
   const box = sandbox()
   try {
     const fake = fakeActivationSubagents(async () => runReturning({ stopReason: 'completed' }).handle)
@@ -530,7 +587,7 @@ test('child writes carry consolidator provenance and its budget does not gate an
       )
       // Another agent calling the tool while the child's cap is spent sees no cap.
       await add.execute({ text: 'main fact', tier: 'project' }, mainExec)
-      return runReturning({ stopReason: 'completed', structured: { summary: 'ok', changed: true } }).handle
+      return runReturning({ stopReason: 'completed', output: receiptOutput('ok', true) }).handle
     }, () => { reservations.at(-1)!.markNarrowed() })
 
     await runChildConsolidation(deps(box.runtime, fake.service), {

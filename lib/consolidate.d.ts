@@ -133,7 +133,7 @@ export interface ConsolidatorDeps {
         readonly timeoutMs: number;
         /**
          * Child-id reservations shared with the plugin's `agent/created` listener,
-         * used by DSH 0.3's startActivation path to identify and narrow the child.
+         * used by DSH 0.4's startActivation path to identify and narrow the child.
          */
         readonly registry?: ChildRegistry;
     };

@@ -246,8 +246,8 @@ export declare function compileOutput(spec: ValueSchemaSpec): JsonSchemaNode;
 /**
  * Assert a raw schema is object-rooted and structurally self-consistent.
  *
- * Used for the consolidator's `outputSchema`, which the harness requires to be
- * object-rooted.
+ * Used for the consolidator's JSON text-receipt schema, whose shape must stay
+ * object-rooted even though DSH 0.4 no longer accepts a subagent `outputSchema`.
  */
 export declare function assertObjectJsonSchema(schema: unknown): void;
 /**

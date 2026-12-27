@@ -2,6 +2,28 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 2.0.0
+
+Targets DSH 0.4.x exclusively.
+
+**Compatibility**
+
+- Peer and dev dependencies moved from DSH 0.3 (`0.3.0-rc.4`, cordis `~4.2.1`) to
+  DSH 0.4 (`^0.4.0-rc.1`, `0.4.0-rc.1`, cordis `~4.3.0`).
+- Type-level conformance checks now pin the DSH 0.4 subagent contracts:
+  `startActivation()` with a reserved child id, `SubagentResult.output`, the
+  persona section name and order. The removed `outputSchema` and
+  `STRUCTURED_OUTPUT_TOOL` / `SubagentResult.structured` contracts are gone.
+- DSH 0.4 subagents no longer accept `outputSchema`. The consolidator persona now
+  asks the child to end with a JSON `{"summary":"...","changed":true|false}`
+  object in its final assistant text; the plugin parses plain, fenced, or
+  prose-wrapped JSON from `SubagentResult.output` and falls back to a clipped
+  text summary with `changed: false` when parsing fails. Actual changes are still
+  decided solely by store revision comparison.
+- Updated tests and wiring fakes for the 0.4 subagent result shape, including
+  fenced-JSON and unparseable-output receipt tests.
+- Updated README/DESIGN compatibility and consolidation descriptions to DSH 0.4.
+
 ## 1.5.2
 
 Refinements from the v1.5.1 review: fewer instruction-risk false positives,

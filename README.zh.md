@@ -76,18 +76,17 @@ dsh plugin --profile web add github:RocoFish/deepseek-memory
 
 ## 兼容版本
 
-本插件面向 DSH 0.3.x 线做兼容性校验：五个 `@deepseek-ai/dsh-*` 的
-`peerDependencies` 声明为 `^0.3.0-rc.1`，`@deepseek-ai/cordis` 声明为 `~4.2.1`，
-因此 0.3.x 宿主——包括 `0.3.0-rc.4` 这类预发布版——都能通过安装时的兼容性闸。
-开发与类型检查以 `0.3.0-rc.4` 为准。
+本插件面向 DSH 0.4.x 线做兼容性校验：五个 `@deepseek-ai/dsh-*` 的
+`peerDependencies` 声明为 `^0.4.0-rc.1`，`@deepseek-ai/cordis` 声明为 `~4.3.0`，
+因此 0.4.x 宿主——包括 `0.4.0-rc.1` 这类预发布版——都能通过安装时的兼容性闸。
+开发与类型检查以 `0.4.0-rc.1` 为准。
 
 整理路径由运行时的宿主探测（[`canNarrowChildren()`](src/subagent.ts)）决定，
 而不是看版本号：
 
 | 宿主 | 整理路径 |
 | --- | --- |
-| DSH 0.3.x（`startActivation()` + 串行 `agent/created` 事件） | 设计上的**受限 child agent** 路径：插件通过 `startActivation()` 以调用方交付方式启动本地 child，并在 `agent/created` 阶段把它的继承工具收窄为 `memory_*`、用 child 作用域的 persona 遮蔽部署 persona；配置的 provider 必须是本地（`continuable: true`）provider。 |
-| 没有 `startActivation()` 的旧版 0.2 主机 | 不启动带工具的 child，统一使用无工具直连模型退化路径。 |
+| DSH 0.4.x（`startActivation()` + 串行 `agent/created` 事件） | 设计上的**受限 child agent** 路径：插件通过 `startActivation()` 以调用方交付方式启动本地 child，并在 `agent/created` 阶段把它的继承工具收窄为 `memory_*`、用 child 作用域的 persona 遮蔽部署 persona；配置的 provider 必须是本地（`continuable: true`）provider。child 的最终助手文本带回 JSON `{summary, changed}` 回执（DSH 0.4 移除了 subagent `outputSchema`）。 |
 | 不可用的本地 provider/入口，或任一记忆工具注册失败 | **失败关闭的退化路径**：无工具的直接模型调用，并在加载时告警一次；仍需已配置的 `consolidationRouteProvider`/`consolidationRouteModel`，或会话已学到的模型路由；两者都没有时明确告警并跳过。这是刻意设计而非报错——见[整理是怎么工作的](#整理是怎么工作的)。 |
 
 如果 DSH 升级后插件管理器把本插件报告为“不兼容 / 异常”，请更新插件而不是
@@ -129,7 +128,7 @@ dsh plugin --profile web add github:RocoFish/deepseek-memory
 | `minTurnsBetweenRuns` | `1` | 同一会话两次整理之间的最小已结束轮数。 |
 | `keepHistory` | `true` | 在 `history/` 里保留上一版。 |
 | `requireConfirmation` | `true` | 破坏性操作（`memory_delete`、`memory_restore apply`、`memory_arbitrate`）要求用户在自己的消息中回复一次性确认码；首次调用会展示目标卡片 id 与脱敏文本摘要。整理器无法取得确认码，因此开启时其删除提案一律拒绝。 |
-| `consolidationSubagentProvider` | `spawn` | 整理 **child** 运行的 subagent provider 名（DSH 0.3 的本地进程内 spawn provider 默认注册为 `spawn`）。注意这是 provider **名**，不是模型路由。 |
+| `consolidationSubagentProvider` | `spawn` | 整理 **child** 运行的 subagent provider 名（DSH 0.4 的本地进程内 spawn provider 默认注册为 `spawn`）。注意这是 provider **名**，不是模型路由。 |
 | `consolidationRouteProvider` | — | **退化路径**的 provider 路由，仅在没挂 subagent provider 时使用；省略则复用会话自己记录的路由。 |
 | `consolidationRouteModel` | — | 与上面配对使用的模型 id。 |
 | `consolidationTimeoutMs` | `120000` | 单次整理运行的墙钟上限；超时后已发布的 child 会被主动 dispose，直连请求会被 abort。 |
@@ -146,7 +145,7 @@ dsh plugin --profile web add github:RocoFish/deepseek-memory
 
 闸门放行后，整理以一个**受限 child agent** 运行：
 
-- DSH 0.3 的 `startActivation()` 不再接受逐请求的 `toolFilter`/`persona`。插件
+- DSH 0.4 的 `startActivation()` 不接受逐请求的 `toolFilter`/`persona`。插件
   先预留一个 child id，再以 `delivery: 'caller'` 启动本地 provider；串行的
   `agent/created` 监听器按这个 id 认出自己的 child，并在它第一次装配提示词之前
   对 child 自己的作用域执行 `tools.restrict({ allow: [memory_*] })` 和一份
@@ -154,7 +153,9 @@ dsh plugin --profile web add github:RocoFish/deepseek-memory
   本地可收窄的 provider，这次运行就**失败关闭**并销毁 child；
 - 其余所有工具从 child 的提示里**移除**，并在执行层**拒绝**——所以无论对话内容
   怎么诱导，它都读不到也写不了你的仓库；
-- `outputSchema` 让它返回一份结构化回执；
+- DSH 0.4 移除了 subagent 的 `outputSchema`；persona 要求 child 在最终助手消息里只回复
+  JSON `{"summary":"...","changed":true|false}`，插件从 `SubagentResult.output`
+  的最终文本中解析（兼容纯 JSON 或 fenced JSON）；
 - 它**不继承父会话历史**，所以整理永远不会撑大主对话的上下文。
 
 child 通过**本插件自己的工具**写记忆，所以每一条上限和每一条纠错文案照旧生效。这也正是
@@ -229,7 +230,7 @@ subagent 的部署也能整理。
   运行时同时比较磁盘 revision 和加载时原始字节的 SHA-256 指纹。并发写入的处理是
   **拒绝、然后重读**——绝不合并，因为两个模型写出的库做合并，本身又是一个注入面。
 - **整理器读到什么也无法据此行动**。child agent 仅有的工具是 `memory_*`，其余
-  工具在提示层移除、在执行层拒绝；DSH 0.3 上用 child 作用域的
+  工具在提示层移除、在执行层拒绝；DSH 0.4 上用 child 作用域的
   `tools.restrict({ allow: [memory_*] })` 与 persona 区段完成收窄，收窄失败就不启动
   child（fail closed）。一轮对话如果试图论证“先读这个文件 / 跑这条
   命令，再决定记什么”，会发现 child 根本没有这个能力；而 child 返回的回执也要
@@ -383,7 +384,7 @@ Cordis 4.2.1 中，声明 `inject: ['tools']` 的插件在 `tools` 不可用时�
 
 **2. 没有万能的 `plugin` 消息来源。** `MessageSourceMap` 是可合并扩展的联合类型，
 每个生产者**在自己的模块里声明自己的 `kind`**。写 `{ kind: 'plugin', plugin: 'x' }`
-——旧版本接受的形状，而且在 harness 自己的测试夹具里到处都是——在 0.3 下**通不过类型
+——旧版本接受的形状，而且在 harness 自己的测试夹具里到处都是——在 DSH 0.4 下**通不过类型
 检查**，且在执行运行时强制的版本上会在日志边界抛
 `format v4 message requires a producer-owned source kind`。本插件在
 [`src/source.ts`](src/source.ts) 里声明自己的 kind。而注入**刻意完全不用消息注入**：
@@ -391,7 +392,7 @@ Cordis 4.2.1 中，声明 `inject: ['tools']` 的插件在 `tools` 不可用时�
 
 **3. 轮次边界是 `agent/status` → `idle`，不是 `agent/turn-stopping`。** 后者是
 serial 且被 await 的监听器，在那里整理会给**每一轮**都加上模型延迟。`agent/status`
-是 `emit`，所以记忆工作发生在轮次已经关闭之后，没有任何东西在等它。DSH 0.3 会在
+是 `emit`，所以记忆工作发生在轮次已经关闭之后，没有任何东西在等它。DSH 0.4 会在
 `running` 与 `idle` 两个方向上都发出 `agent/status`，因此监听器显式忽略
 `running`，只在 `idle` 时开启整理。
 
@@ -443,15 +444,16 @@ shell 有这个变量，而宿主自己的启动环境没有，于是工具在 G
 
 结构接口有可能和真实接口悄悄漂移，所以
 [`src/typecheck.ts`](src/typecheck.ts) 把插件的接口钉在已发布 SDK 的类型上。
-**这个校验已经抓出两个真实错误**：一处 `readonly ContentBlock[]`（SDK 要求可变数组），
-一处 `outputSchema` 类型过宽导致不可赋值。1.1.0 版把它对准 DSH 0.3
-（`@deepseek-ai/dsh-subagent@0.3.0-rc.4`）：`SubagentRuntime` 的 `start()` 已被
-`startActivation()` 取代，逐请求的 `toolFilter`/`persona` 也不再存在。插件于是改走
-`startActivation()`，并在串行的 `agent/created` 阶段按预留 child id 认出自己的
-子代理、通过 child 作用域的 `tools.restrict` 和 persona 区段完成收窄；收窄不了的
-宿主或 provider 会**失败关闭**（fail closed）地退回直连模型路径或拒绝该次运行，并在
-加载时说明一次。类型检查同时钉住 0.3 的 persona 区段名、区段 order 名和
-`structured_output` 工具名，避免 SDK 常量改名后静默失配。
+**这个校验已经抓出真实错误**：一处 `readonly ContentBlock[]`（SDK 要求可变数组），
+一处 `outputSchema` 类型过宽导致不可赋值。2.0.0 版把它对准 DSH 0.4
+（`@deepseek-ai/dsh-subagent@0.4.0-rc.1`）：`startActivation()` 仍是启动入口，
+但子代理结构化输出（`outputSchema` / `SubagentResult.structured` /
+`structured_output`）已被移除。插件继续在串行的 `agent/created` 阶段按预留 child id
+认出自己的子代理、通过 child 作用域的 `tools.restrict` 和 persona 区段完成收窄，
+并从最终助手文本（`SubagentResult.output`）解析 JSON 回执，而不是读取结构化结果字段。
+收窄不了的宿主或 provider 会**失败关闭**（fail closed）地退回直连模型路径或拒绝该次运行，
+并在加载时说明一次。类型检查同时钉住 0.4 的 persona 区段名、区段 order 名和
+`SubagentResult.output` 形状，避免 SDK 常量或字段改名后静默失配。
 
 ### 产物自包含：零裸导入
 

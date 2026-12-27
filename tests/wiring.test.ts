@@ -18,6 +18,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SubagentActivationSpec } from '@deepseek-ai/dsh-subagent'
 import * as plugin from '../src/index.ts'
 import { CONSOLIDATOR_PERSONA, MEMORY_TOOL_NAMES, PERSONA_PREFIX_SECTION, type SubagentRunLike } from '../src/subagent.ts'
@@ -58,14 +59,14 @@ function makeCtx(options: {
   llmReply?: string
   /**
    * Which stream chunk shape the fake LLM uses. `'v03'` (default) emits the
-   * DSH 0.3 typed protocol (`text-delta` / `block-end` / `finish`); `'legacy'`
-   * emits the DSH 0.2 `{delta:{content}}` shape; `'mixed'` streams one block as
+   * DSH 0.4 typed protocol (`text-delta` / `block-end` / `finish`); `'legacy'`
+   * emits the older `{delta:{content}}` shape; `'mixed'` streams one block as
    * deltas and emits a second block only as `block-end`.
    */
   llmStyle?: 'v03' | 'legacy' | 'mixed'
   /**
    * Which subagent surface the fake host exposes. `'activation'` (default) is
-   * the DSH 0.3 `startActivation()` entry point; `'none'` exposes a subagent
+   * the DSH 0.4 `startActivation()` entry point; `'none'` exposes a subagent
    * service with no start method at all.
    */
   subagentsStyle?: 'activation' | 'none'
@@ -127,7 +128,7 @@ function makeCtx(options: {
             childCalls.push(request)
             if (options.failChildStart === true) throw new Error('subagent provider "spawn" is not registered')
             const childId = typeof request.childId === 'string' ? request.childId : 'child-auto'
-            // The real DSH 0.3 agent factory emits the serial `agent/created`
+            // The real DSH 0.4 agent factory emits the serial `agent/created`
             // event before startActivation resolves; emulate it with a child
             // scoped context exposing the two narrowing services.
             const childCtx = {
@@ -156,7 +157,10 @@ function makeCtx(options: {
               await listener({ agent: { id: childId, ctx: childCtx }, source: 'startup' })
             }
             return options.onChild?.(request) ?? {
-              result: Promise.resolve({ stopReason: 'completed', structured: { summary: 'no change', changed: false } }),
+              result: Promise.resolve({
+                stopReason: 'completed',
+                output: [{ type: 'text', text: '{"summary":"no change","changed":false}' }] as readonly ContentBlock[],
+              }),
               dispose: () => {},
             }
           },
@@ -307,7 +311,7 @@ test('the prompt section reflects memory written after the section was registere
   } finally { started.restore(); started.dispose(); handle.cleanup() }
 })
 
-test('a closed turn with a durable signal starts a narrowed DSH 0.3 child agent', async () => {
+test('a closed turn with a durable signal starts a narrowed DSH 0.4 child agent', async () => {
   const handle = makeCtx()
   const started = await start(handle)
   try {
@@ -319,7 +323,7 @@ test('a closed turn with a durable signal starts a narrowed DSH 0.3 child agent'
 
     assert.equal(handle.childCalls.length, 1, 'one child should have been started')
     const request = handle.childCalls[0]!
-    assert.equal(request.provider, 'spawn', 'DSH 0.3 in-process spawn registers under the provider name spawn')
+    assert.equal(request.provider, 'spawn', 'DSH 0.4 in-process spawn registers under the provider name spawn')
     assert.equal(request.delivery, 'caller', 'the result returns to the plugin without a notice in the user conversation')
     assert.equal(typeof request.childId, 'string', 'the plugin reserves the child id so it can identify and narrow it')
     assert.deepEqual(handle.childRestrictions, [{ allow: [...MEMORY_TOOL_NAMES] }],
@@ -360,7 +364,7 @@ test('a running status transition does not trigger consolidation', async () => {
     handle.emitSession('session-1', assistantEvent('好。', 2))
     handle.emitStatus('session-1', 'running')
     await settle()
-    assert.equal(handle.childCalls.length, 0, 'DSH 0.3 emits agent/status for running too; only idle closes a turn')
+    assert.equal(handle.childCalls.length, 0, 'DSH 0.4 emits agent/status for running too; only idle closes a turn')
     handle.emitStatus('session-1', 'idle')
     await settle()
     assert.equal(handle.childCalls.length, 1)
@@ -439,11 +443,11 @@ test('a host whose subagent service exposes no start entry point consolidates vi
       'the plugin must say once at load that the child path is unavailable')
     const rendered = handle.renderSection()
     assert.match(rendered, /the build uses tsc/,
-      'the direct model path (streaming DSH 0.3 text-delta chunks) must still consolidate memory')
+      'the direct model path (streaming DSH 0.4 text-delta chunks) must still consolidate memory')
   } finally { started.restore(); started.dispose(); handle.cleanup() }
 })
 
-test('the direct fallback still reads the legacy DSH 0.2 stream chunk shape', async () => {
+test('the direct fallback still reads legacy stream chunk shapes', async () => {
   const handle = makeCtx({
     omit: ['subagents'],
     llmStyle: 'legacy',
@@ -660,7 +664,7 @@ test('the consolidation child turn cannot recursively trigger another consolidat
 })
 
 test('a turn that closes while consolidation is running is queued and run afterward', async () => {
-  let releaseFirst: ((value: { stopReason: string; structured?: unknown }) => void) | undefined
+  let releaseFirst: ((value: { stopReason: string; output: readonly ContentBlock[] }) => void) | undefined
   let call = 0
   const handle = makeCtx({
     onChild: () => {
@@ -672,7 +676,10 @@ test('a turn that closes while consolidation is running is queued and run afterw
         }
       }
       return {
-        result: Promise.resolve({ stopReason: 'completed', structured: { summary: 'second run', changed: false } }),
+        result: Promise.resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text: '{"summary":"second run","changed":false}' }] as readonly ContentBlock[],
+        }),
         dispose: () => {},
       }
     },
@@ -691,7 +698,10 @@ test('a turn that closes while consolidation is running is queued and run afterw
     await settle()
     assert.equal(handle.childCalls.length, 1, 'no overlapping run starts while the first is in flight')
 
-    releaseFirst!({ stopReason: 'completed', structured: { summary: 'first', changed: false } })
+    releaseFirst!({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: '{"summary":"first","changed":false}' }],
+    })
     await settle()
     assert.equal(handle.childCalls.length, 2, 'the queued turn is consolidated after the first run settles')
   } finally { started.restore(); started.dispose(); handle.cleanup() }

@@ -420,7 +420,7 @@ export class MemoryRuntime {
    * store" bound the direct path gets from {@link MAX_ACTIONS_PER_RUN}, enforced
    * at the tool gate rather than by trusting the model to stop.
    *
-   * `scopeId` is the reserved child agent id for DSH 0.3 children. Omitting it
+   * `scopeId` is the reserved child agent id for DSH 0.4 children. Omitting it
    * arms the unscoped legacy slot used by the 0.2 start path.
    */
   armMutationBudget(cap: number, scopeId?: string): void {
