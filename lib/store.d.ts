@@ -129,15 +129,23 @@ export declare function migrateV1Entry(entry: {
     origin: MemoryEntry['origin'];
     sourceSession?: string;
 }, tier: MemoryTier): MemoryEntry;
+/** Registration fields that distinguish two cards carrying the same text. */
+export interface EntryIdRegistration {
+    readonly scope?: MemoryScope;
+    readonly subject?: string;
+    readonly key?: string;
+}
 /**
- * Derive an entry id from its text.
+ * Derive an entry id from its text, optionally scoped to its registration.
  *
- * Deriving rather than randomizing gives idempotent adds for free: the same fact
- * expressed the same way lands on the same id, so "remember X" twice does not
- * grow the store, and a conflicting add is detected instead of duplicated.
+ * With no registration this keeps the historical text-only hash so old stores
+ * stay readable. New cards pass their `(scope, subject, key)` so the same
+ * wording can legitimately exist under two subjects, scopes, or keys without
+ * sharing an id.
  * @param text - normalized entry text.
+ * @param registration - optional household-registration fields.
  */
-export declare function entryId(text: string): string;
+export declare function entryId(text: string, registration?: EntryIdRegistration): string;
 /** One in-memory view of a store file, with the invariants enforced in code. */
 export declare class MemoryStore {
     #private;

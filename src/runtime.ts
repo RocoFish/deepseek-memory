@@ -105,6 +105,7 @@ const CONFIRMATION_TTL_MS = 10 * 60_000
 const CONFIRMATION_SUMMARY_CHARS = 80
 
 interface PendingConfirmation {
+  readonly op: string
   readonly idsKey: string
   readonly code: string
   readonly expiresAt: number
@@ -518,7 +519,7 @@ export class MemoryRuntime {
    * predictable from the card text and can be coaxed out of a user by an
    * injected instruction; the code cannot.
    */
-  confirmDestructive(agentId: string | undefined, targets: readonly DestructiveTarget[]): void {
+  confirmDestructive(agentId: string | undefined, targets: readonly DestructiveTarget[], op: string): void {
     if (!this.#config.requireConfirmation || targets.length === 0) return
     if (agentId === undefined || agentId === '') {
       throw new MemoryError(
@@ -530,19 +531,24 @@ export class MemoryRuntime {
     const idsKey = JSON.stringify(ids)
     const now = this.#now()
     const texts = this.#sessionUserTexts.get(agentId) ?? []
-    let pending = this.#sessionConfirmations.get(agentId)
-    if (pending !== undefined && pending.expiresAt <= now) {
-      this.#sessionConfirmations.delete(agentId)
-      pending = undefined
-    }
-    if (pending !== undefined && pending.idsKey === idsKey) {
-      if (containsConfirmationCode(texts.join('\n'), pending.code)) {
+    const pending = this.#sessionConfirmations.get(agentId)
+    if (pending !== undefined) {
+      // Any confirmation attempt consumes the pending code. A matching
+      // operation whose code is in the current user message succeeds; every
+      // other attempt invalidates it and issues a fresh code.
+      const matches = pending.expiresAt > now
+        && pending.op === op
+        && pending.idsKey === idsKey
+      if (matches && containsConfirmationCode(texts.join('\n'), pending.code)) {
         this.#sessionConfirmations.delete(agentId)
+        this.#sessionUserTexts.delete(agentId)
         return
       }
+      this.#sessionConfirmations.delete(agentId)
     }
-    const code = pending !== undefined && pending.idsKey === idsKey ? pending.code : newConfirmationCode()
+    const code = newConfirmationCode()
     this.#sessionConfirmations.set(agentId, {
+      op,
       idsKey,
       code,
       expiresAt: now + CONFIRMATION_TTL_MS,
@@ -557,7 +563,7 @@ export class MemoryRuntime {
         'Targets:',
         ...lines,
         `Ask the user to reply with this confirmation code: ${code}`,
-        `Only the code in the user's own next message authorizes the operation; an id alone is not enough. The code is valid for 10 minutes and covers: ${summary}.`,
+        `Only the code in the user's own next message authorizes this one operation; an id alone is not enough. The code is single-use, valid for 10 minutes, and covers ${op} for: ${summary}.`,
       ].join('\n'),
       'MEMORY_CONFIRMATION_REQUIRED',
     )
@@ -883,12 +889,40 @@ export class MemoryRuntime {
     return { stale: statMtimeMs !== undefined && Date.now() - statMtimeMs > LOCK_STALE_MS, raw }
   }
 
+  /** Remove a reclaim guard left behind by a crashed reclaimer. */
+  #clearStaleReclaimGuard(guardPath: string): void {
+    try {
+      const stat = lstatSync(guardPath, { throwIfNoEntry: false })
+      if (stat === undefined || stat.isSymbolicLink() || !stat.isFile()) return
+      if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) unlinkSync(guardPath)
+    } catch { /* another reclaimer may be cleaning it */ }
+  }
+
   /**
    * Delete a stale lock only if the file still has the exact bytes observed
-   * when it was classified stale. Re-reading prevents a reclaimer from
-   * deleting a fresh lock created by another process after a race.
+   * when it was classified stale. A separate exclusive-create reclaim guard
+   * serializes reclaimers, closing the TOCTOU window between re-reading the
+   * stale bytes and unlinking a lock another process may just have created.
    */
   #reclaimLock(lockPath: string, observedRaw: string, tier: MemoryTier): boolean {
+    const guardPath = `${lockPath}.reclaim`
+    const guardToken = randomUUID()
+    this.#clearStaleReclaimGuard(guardPath)
+    let guardHandle: number
+    try {
+      guardHandle = openSync(guardPath, 'wx', 0o600)
+    } catch {
+      return false
+    }
+    try {
+      writeFileSync(guardHandle, JSON.stringify({
+        token: guardToken,
+        pid: process.pid,
+        createdAt: Date.now(),
+      }))
+    } finally {
+      closeSync(guardHandle)
+    }
     try {
       this.#assertLockPath(lockPath, tier)
       const currentRaw = readFileSync(lockPath, 'utf8')
@@ -899,6 +933,13 @@ export class MemoryRuntime {
       return true
     } catch {
       return false
+    } finally {
+      try {
+        const raw = readFileSync(guardPath, 'utf8')
+        let owner: unknown
+        try { owner = (JSON.parse(raw) as { token?: unknown }).token } catch { owner = undefined }
+        if (owner === guardToken) unlinkSync(guardPath)
+      } catch { /* already gone or stale-cleaned */ }
     }
   }
 
@@ -964,6 +1005,8 @@ export class MemoryRuntime {
     liveOverflow: number
     nonInjectableLive: number
     budgetOmitted: number
+    truncatedEntries: number
+    overBudgetEntries: number
     staleEntries: number
     instructionLike: number
     revision: number
@@ -1007,6 +1050,8 @@ export class MemoryRuntime {
           liveOverflow: store.liveOverflow,
           nonInjectableLive: hiddenLive(tier, store),
           budgetOmitted,
+          truncatedEntries: injection?.rendered.truncatedByTier[tier] ?? 0,
+          overBudgetEntries: injection?.rendered.overBudgetByTier[tier] ?? 0,
           staleEntries: live.filter(entry => isStaleEntry(entry, now, this.staleAfterDaysFor(tier))).length,
           instructionLike: live.filter(entry => isInstructionRisk(entry)).length,
           revision: store.revision,
@@ -1022,6 +1067,8 @@ export class MemoryRuntime {
           liveOverflow: 0,
           nonInjectableLive: 0,
           budgetOmitted: 0,
+          truncatedEntries: 0,
+          overBudgetEntries: 0,
           staleEntries: 0,
           instructionLike: 0,
           revision: 0,

@@ -2,6 +2,42 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 2.0.1
+
+Correctness and hardening follow-up from the v2.0.0 review.
+
+**Correctness**
+
+- `store.add` now matches duplicates by household registration
+  (`scope`, `subject`, `key`) when any of those fields is supplied; different
+  registrations of the same text create separate cards instead of being merged.
+  Adding without registration fields keeps the historical loose text dedupe.
+- New entry ids incorporate the registration (`sha256(scope, subject, key, text)`)
+  so same-text cards in different scopes/subjects can coexist; legacy ids remain
+  readable. `renderMemory` deduplicates by `(tier, id)` so the same id in both
+  tiers renders under each tier instead of swallowing one layer's copy.
+- `renderMemory` hard-truncates a single row that exceeds the injection budget
+  with `…[truncated]` (preserving provenance) instead of letting the whole tier
+  silently disappear; `memory_status` / `describe()` now report
+  `truncatedEntries` and `overBudgetEntries` (cards too long to fit even after
+  truncation).
+- Confirmation codes are now bound to the operation (`delete`,
+  `arbitrate:<action>`, `restore:apply`) as well as the target ids, are consumed
+  by any verification attempt, and only match the latest user message rather
+  than accumulated history.
+
+**Hardening**
+
+- Lock reclaim now takes an exclusive-create `.reclaim` guard and re-verifies
+  raw lock bytes before unlinking, closing the reclaim TOCTOU race; snapshots
+  and exports are covered by a whitelist regression test showing lock, history,
+  and stray tier files are never collected.
+- Instruction-risk matching normalizes NFKC width, zero-width/soft-hyphen
+  characters, and Chinese whitespace insertion before matching.
+- `parseProposal` tries the full reply, then fenced blocks from last to first,
+  then balanced JSON objects with string/nesting awareness.
+- The gate keeps `explicit-remember` signals inside blockquotes.
+
 ## 2.0.0
 
 Targets DSH 0.4.x exclusively.

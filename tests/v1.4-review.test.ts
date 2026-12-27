@@ -189,13 +189,13 @@ test('destructive operations require the confirmation code from the current user
     assert.equal(box.runtime.store('user').size, 1)
 
     box.runtime.noteSessionUserTexts('session-1', [`please delete ${id}`])
-    await assert.rejects(
-      () => remove.execute({ id, tier: 'user' }, exec),
-      errorCode('MEMORY_CONFIRMATION_REQUIRED'),
-      'an id alone is not confirmation',
-    )
+    const second = await remove.execute({ id, tier: 'user' }, exec).catch((error: unknown) => error)
+    assert.ok(second instanceof Error && 'code' in second && (second as { code: string }).code === 'MEMORY_CONFIRMATION_REQUIRED')
+    const freshCode = /confirmation code: ([A-F0-9-]+)/.exec(second.message)?.[1]
+    assert.ok(freshCode, 'a failed verification issues a fresh code')
+    assert.notEqual(freshCode, code, 'the old code is invalidated by the failed attempt')
 
-    box.runtime.noteSessionUserTexts('session-1', [`confirm ${code}`])
+    box.runtime.noteSessionUserTexts('session-1', [`confirm ${freshCode}`])
     await remove.execute({ id, tier: 'user' }, exec)
     assert.equal(box.runtime.store('user').size, 0)
   } finally { box.cleanup() }
@@ -280,25 +280,37 @@ test('memory_import refuses tampered export directories', async () => {
   } finally { box.cleanup() }
 })
 
-test('duplicate add updates a default key registration and refuses conflicting explicit keys', () => {
+test('duplicate add keeps different registrations separate and matches identical ones', () => {
   const store = new MemoryStore('user', { maxEntries: 5, maxEntryChars: 200 })
   const first = store.add({ text: 'User uses pnpm.', origin: 'assistant', now: 1 })
   assert.equal(first.entry.key, first.entry.id)
-  const updated = store.add({
+  const second = store.add({
     text: 'User uses pnpm.',
     origin: 'assistant',
     now: 2,
     subject: 'workflow',
     key: 'package-manager',
   })
-  assert.equal(updated.created, false)
-  assert.equal(updated.updated, true)
-  assert.equal(updated.entry.subject, 'workflow')
-  assert.equal(updated.entry.key, 'package-manager')
-  assert.throws(
-    () => store.add({ text: 'User uses pnpm.', origin: 'assistant', now: 3, key: 'other-key' }),
-    errorCode('MEMORY_ENTRY_DUPLICATE'),
-  )
+  assert.equal(second.created, true, 'a different subject/key is a separate card')
+  assert.notEqual(second.entry.id, first.entry.id)
+  assert.equal(second.entry.subject, 'workflow')
+  assert.equal(second.entry.key, 'package-manager')
+  assert.equal(store.size, 2)
+
+  const same = store.add({
+    text: 'User uses pnpm.',
+    origin: 'assistant',
+    now: 3,
+    subject: 'workflow',
+    key: 'package-manager',
+  })
+  assert.equal(same.created, false)
+  assert.equal(same.entry.id, second.entry.id)
+  assert.equal(store.size, 2)
+
+  const third = store.add({ text: 'User uses pnpm.', origin: 'assistant', now: 4, key: 'other-key' })
+  assert.equal(third.created, true, 'a different explicit key is also a separate card')
+  assert.equal(store.size, 3)
 })
 
 test('memory_status reports cards omitted by the injection budget', async () => {

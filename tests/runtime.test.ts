@@ -533,3 +533,27 @@ test('two project directories stay isolated without invalidating each other', as
     assert.equal(runtime.store('project', two).entries()[0]?.text, 'project two convention')
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
+
+test('concurrent stale-lock reclaimers serialize and keep both writes', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'memory-reclaim-'))
+  const home = join(root, 'home')
+  const cwd = join(root, 'project')
+  const first = new MemoryRuntime(configFixture(), home, cwd, () => 1000)
+  const second = new MemoryRuntime(configFixture(), home, cwd, () => 1000)
+  try {
+    await first.commitMutation('project', undefined, store => store.add({ text: 'seed fact', origin: 'user', now: 1 }))
+    const dir = join(cwd, PROJECT_MEMORY_DIR)
+    const lockPath = join(dir, LOCK_FILE)
+    writeFileSync(lockPath, JSON.stringify({ pid: 99_999_999, token: 'dead-owner', createdAt: Date.now() }))
+    await Promise.all([
+      first.commitMutation('project', undefined, store => store.add({ text: 'writer a fact', origin: 'user', now: 2 })),
+      second.commitMutation('project', undefined, store => store.add({ text: 'writer b fact', origin: 'user', now: 3 })),
+    ])
+    const texts = JSON.parse(readFileSync(join(dir, STORE_FILE), 'utf8')).entries.map((entry: { text: string }) => entry.text)
+    assert.ok(texts.includes('seed fact'))
+    assert.ok(texts.includes('writer a fact'))
+    assert.ok(texts.includes('writer b fact'))
+    assert.equal(existsSync(lockPath), false, 'the lock is released after both commits')
+    assert.equal(existsSync(`${lockPath}.reclaim`), false, 'the reclaim guard is released')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})

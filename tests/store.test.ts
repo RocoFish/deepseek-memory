@@ -383,3 +383,54 @@ test('migrateV1Entry keeps the id so dedup history survives', () => {
   const derived = migrateV1Entry({ text: 'a fact', tags: [], createdAt: 1, updatedAt: 2, origin: 'user' }, 'user')
   assert.equal(derived.id, entryId('a fact'))
 })
+
+test('same text under different registrations creates distinct cards with distinct ids', () => {
+  const store = new MemoryStore('user', { maxEntries: 10, maxEntryChars: 200 })
+  const workflow = store.add({ text: 'Use pnpm.', origin: 'assistant', now: 1, subject: 'workflow' })
+  const tooling = store.add({ text: 'Use pnpm.', origin: 'assistant', now: 2, subject: 'tooling' })
+  assert.equal(workflow.created, true)
+  assert.equal(tooling.created, true)
+  assert.notEqual(workflow.entry.id, tooling.entry.id, 'different subjects must not share an id')
+  assert.equal(store.size, 2)
+
+  const same = store.add({ text: 'Use pnpm.', origin: 'assistant', now: 3, subject: 'workflow' })
+  assert.equal(same.created, false)
+  assert.equal(same.entry.id, workflow.entry.id)
+  assert.equal(store.size, 2)
+
+  const scoped = store.add({
+    text: 'Use pnpm.',
+    origin: 'assistant',
+    now: 4,
+    scope: 'personal-topic',
+    subject: 'deepseek-memory',
+  })
+  assert.equal(scoped.created, true, 'a different scope is a separate card')
+  assert.equal(store.size, 3)
+
+  const loose = store.add({ text: 'Use pnpm.', origin: 'assistant', now: 5 })
+  assert.equal(loose.created, false, 'an unregistered add keeps the historical loose text dedupe')
+
+  const keyed = store.add({ text: 'Use pnpm.', origin: 'assistant', now: 6, key: 'package-manager' })
+  assert.equal(keyed.created, true, 'a different explicit key is a separate card')
+  const keyedAgain = store.add({ text: 'Use pnpm.', origin: 'assistant', now: 7, key: 'package-manager' })
+  assert.equal(keyedAgain.created, false)
+  assert.equal(keyedAgain.entry.id, keyed.entry.id)
+  assert.equal(store.size, 4)
+})
+
+test('registered entry ids incorporate scope, subject, and key', () => {
+  const base = { scope: 'project' as const, subject: 'project' }
+  assert.notEqual(
+    entryId('same fact', { ...base, key: '' }),
+    entryId('same fact', { scope: 'personal-global', subject: 'preference', key: '' }),
+  )
+  assert.notEqual(
+    entryId('same fact', { ...base, subject: 'one', key: '' }),
+    entryId('same fact', { ...base, subject: 'two', key: '' }),
+  )
+  assert.notEqual(
+    entryId('same fact', { ...base, key: 'one' }),
+    entryId('same fact', { ...base, key: 'two' }),
+  )
+})

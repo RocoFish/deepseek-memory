@@ -11,8 +11,10 @@ For implementation constraints (Cordis wiring, packaging, turn boundaries), see
 **Decision:** the plugin never persists raw conversation logs. The store holds
 only short, distilled facts, and the effective cards from that small store are
 considered for injection into every request — subject to the injection budget:
-entries that do not fit are omitted with a pointer to `memory_search`, and the
-ceilings in §4 are what keep overflow from being the normal case.
+a single overlong row is truncated with `…[truncated]` rather than emptying its
+tier, other entries that do not fit are omitted with a pointer to `memory_search`,
+`memory_status` reports truncated and over-budget counts, and the ceilings in §4
+are what keep overflow from being the normal case.
 
 **Why:** a transcript is the highest-noise, highest-cost data a memory system
 can hold. It contains secrets typed once and never relevant again, one-off

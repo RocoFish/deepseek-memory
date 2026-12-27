@@ -400,7 +400,9 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
         state.consumed = false
       }
       state.user.push(contribution.text)
-      runtime.noteSessionUserTexts(sessionId, state.user)
+      // Confirmation checks only the latest user message, never accumulated
+      // older turns; the turn capture keeps the full list for the gate.
+      runtime.noteSessionUserTexts(sessionId, [contribution.text])
     } else {
       state.assistant.push(contribution.text)
     }

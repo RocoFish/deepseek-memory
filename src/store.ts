@@ -349,21 +349,42 @@ function hashText(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 16)
 }
 
-/**
- * Derive an entry id from its text.
- *
- * Deriving rather than randomizing gives idempotent adds for free: the same fact
- * expressed the same way lands on the same id, so "remember X" twice does not
- * grow the store, and a conflicting add is detected instead of duplicated.
- * @param text - normalized entry text.
- */
-export function entryId(text: string): string {
-  return `m${hashText(normalizeEntryText(text).toLowerCase())}`
+/** Registration fields that distinguish two cards carrying the same text. */
+export interface EntryIdRegistration {
+  readonly scope?: MemoryScope
+  readonly subject?: string
+  readonly key?: string
 }
 
-/** Whether one stored entry already carries this normalized fact. */
-function sameFact(entry: MemoryEntry, text: string, id: string): boolean {
-  return entry.id === id || entry.text.trim().toLowerCase() === text.trim().toLowerCase()
+/**
+ * Derive an entry id from its text, optionally scoped to its registration.
+ *
+ * With no registration this keeps the historical text-only hash so old stores
+ * stay readable. New cards pass their `(scope, subject, key)` so the same
+ * wording can legitimately exist under two subjects, scopes, or keys without
+ * sharing an id.
+ * @param text - normalized entry text.
+ * @param registration - optional household-registration fields.
+ */
+export function entryId(text: string, registration?: EntryIdRegistration): string {
+  const normalized = normalizeEntryText(text).toLowerCase()
+  if (registration === undefined) return `m${hashText(normalized)}`
+  const discriminator = JSON.stringify([
+    registration.scope ?? '',
+    registration.subject ?? '',
+    registration.key ?? '',
+  ])
+  return `m${hashText(`${discriminator}\u0000${normalized}`)}`
+}
+
+/** Default subject for one scope, matching the historical add defaults. */
+function defaultSubjectFor(scope: MemoryScope): string {
+  return scope === 'project' ? 'project' : scope === 'personal-topic' ? 'general' : 'preference'
+}
+
+/** Whether two stored texts are the same normalized fact. */
+function sameText(left: string, right: string): boolean {
+  return left.trim().toLowerCase() === right.trim().toLowerCase()
 }
 
 /** One in-memory view of a store file, with the invariants enforced in code. */
@@ -673,42 +694,44 @@ export class MemoryStore {
     supersedes?: readonly string[]
   }): { entry: MemoryEntry; created: boolean; restored: boolean; updated: boolean } {
     const text = this.#validateText(input.text)
-    const id = entryId(text)
-    const duplicate = this.#entries.find(entry => entry.text.trim().toLowerCase() === text.trim().toLowerCase())
+    const scope = input.scope ?? (this.tier === 'project' ? 'project' : 'personal-global')
+    if (!TIER_SCOPES[this.tier].includes(scope)) {
+      throw new MemoryError(
+        `scope "${scope}" does not belong in the ${this.tier} memory tier; this tier holds: ${TIER_SCOPES[this.tier].join(', ')}. `,
+        'MEMORY_SCOPE_VIOLATION',
+      )
+    }
+    const requestedSubject = input.subject !== undefined && input.subject.trim() !== ''
+      ? normalizeLabel(input.subject, defaultSubjectFor(scope))
+      : undefined
+    const requestedKey = input.key !== undefined && input.key.trim() !== ''
+      ? normalizeLabel(input.key, '')
+      : undefined
+    // With no registration fields the historical loose text dedupe still
+    // applies. Supplying scope, subject, or key makes the match strict so two
+    // legitimate registrations of the same wording stay separate cards.
+    const strictRegistration = input.scope !== undefined
+      || requestedSubject !== undefined
+      || requestedKey !== undefined
+    const importedDuplicate = this.#entries.find(entry =>
+      entry.scope === 'imported' && sameText(entry.text, text))
+    if (importedDuplicate !== undefined) {
+      throw new MemoryError(
+        `that text is staged as imported card ${importedDuplicate.id}; confirm or remove the imported card before adding it again.`,
+        'MEMORY_ENTRY_DUPLICATE',
+      )
+    }
+    const duplicate = this.#entries.find((entry) => {
+      if (!sameText(entry.text, text)) return false
+      if (!strictRegistration) return true
+      if (entry.scope !== scope) return false
+      if (requestedSubject !== undefined && entry.subject !== requestedSubject) return false
+      if (requestedKey !== undefined && entry.key !== requestedKey) return false
+      return true
+    })
     if (duplicate !== undefined) {
-      if (duplicate.scope === 'imported') {
-        throw new MemoryError(
-          `that text is staged as imported card ${duplicate.id}; confirm or remove the imported card before adding it again.`,
-          'MEMORY_ENTRY_DUPLICATE',
-        )
-      }
       if (isLiveEntry(duplicate)) {
-        const hasRegistration = input.subject !== undefined || input.key !== undefined
-        if (!hasRegistration) return { entry: duplicate, created: false, restored: false, updated: false }
-        const nextSubject = input.subject === undefined ? duplicate.subject : normalizeLabel(input.subject, duplicate.subject)
-        const nextKey = input.key === undefined ? duplicate.key : normalizeLabel(input.key, duplicate.id)
-        if (nextSubject === duplicate.subject && nextKey === duplicate.key) {
-          return { entry: duplicate, created: false, restored: false, updated: false }
-        }
-        if (duplicate.key !== duplicate.id) {
-          throw new MemoryError(
-            `that text is already stored as entry ${duplicate.id} under an explicit key "${duplicate.key}"; use memory_update to change its subject or key instead of adding it again.`,
-            'MEMORY_ENTRY_DUPLICATE',
-          )
-        }
-        const updated: MemoryEntry = {
-          ...duplicate,
-          subject: nextSubject,
-          key: nextKey,
-          tags: input.tags === undefined ? duplicate.tags : validateTags(input.tags, 'a duplicate memory entry'),
-          updatedAt: input.now,
-          lastVerifiedAt: duplicate.lastVerifiedAt ?? duplicate.updatedAt,
-          origin: input.origin,
-        }
-        this.#entries[this.#entries.indexOf(duplicate)] = updated
-        this.#revision += 1
-        this.#updatedAt = input.now
-        return { entry: updated, created: false, restored: false, updated: true }
+        return { entry: duplicate, created: false, restored: false, updated: false }
       }
       // A dead card with the same fact is reactivated instead of silently
       // reporting "already remembered" while leaving an archived version dead.
@@ -722,8 +745,8 @@ export class MemoryStore {
       const revived: MemoryEntry = {
         ...duplicate,
         text,
-        subject: input.subject === undefined ? duplicate.subject : normalizeLabel(input.subject, duplicate.subject),
-        key: input.key === undefined ? duplicate.key : normalizeLabel(input.key, duplicate.id),
+        subject: requestedSubject ?? duplicate.subject,
+        key: requestedKey ?? duplicate.key,
         status: 'active',
         confidence: input.confidence ?? provenance.confidence,
         source: input.source ?? provenance.source,
@@ -738,19 +761,14 @@ export class MemoryStore {
       this.#updatedAt = input.now
       return { entry: revived, created: false, restored: true, updated: false }
     }
+
+    const subject = requestedSubject ?? defaultSubjectFor(scope)
+    const id = entryId(text, { scope, subject, key: requestedKey ?? '' })
     const idCollision = this.#entries.find(entry => entry.id === id)
     if (idCollision !== undefined) {
       throw new MemoryError(
         `the generated id ${id} already belongs to another entry; rewrite that entry or rephrase this one.`,
         'MEMORY_ENTRY_DUPLICATE',
-      )
-    }
-
-    const scope = input.scope ?? (this.tier === 'project' ? 'project' : 'personal-global')
-    if (!TIER_SCOPES[this.tier].includes(scope)) {
-      throw new MemoryError(
-        `scope "${scope}" does not belong in the ${this.tier} memory tier; this tier holds: ${TIER_SCOPES[this.tier].join(', ')}. `,
-        'MEMORY_SCOPE_VIOLATION',
       )
     }
 
@@ -770,8 +788,8 @@ export class MemoryStore {
     const entry: MemoryEntry = {
       id,
       scope,
-      subject: normalizeLabel(input.subject, scope === 'project' ? 'project' : scope === 'personal-topic' ? 'general' : 'preference'),
-      key: normalizeLabel(input.key, id),
+      subject,
+      key: requestedKey ?? id,
       text,
       status: 'active',
       confidence: input.confidence ?? provenance.confidence,
@@ -814,11 +832,12 @@ export class MemoryStore {
     }
     const current = this.#entries[index]!
     const text = input.text === undefined ? current.text : this.#validateText(input.text)
+    const nextSubject = input.subject === undefined ? current.subject : normalizeLabel(input.subject, current.subject)
+    const nextKey = input.key === undefined ? current.key : normalizeLabel(input.key, current.key)
     // A rewrite that lands on a different entry's text would silently merge two
     // facts into a duplicate pair, so it is refused as a targeting mistake.
-    const candidateId = entryId(text)
     const collision = this.#entries.find((entry, position) =>
-      position !== index && sameFact(entry, text, candidateId))
+      position !== index && sameText(entry.text, text))
     if (collision !== undefined) {
       throw new MemoryError(
         `that text is already stored as entry ${collision.id}; rewrite it there instead of duplicating it here`,
@@ -838,8 +857,8 @@ export class MemoryStore {
     const updated: MemoryEntry = {
       ...current,
       text,
-      subject: input.subject === undefined ? current.subject : normalizeLabel(input.subject, current.subject),
-      key: input.key === undefined ? current.key : normalizeLabel(input.key, current.key),
+      subject: nextSubject,
+      key: nextKey,
       tags: input.tags === undefined ? current.tags : validateTags(input.tags, 'the updated memory entry'),
       confidence: input.confidence ?? provenance.confidence,
       source: input.source ?? provenance.source,
