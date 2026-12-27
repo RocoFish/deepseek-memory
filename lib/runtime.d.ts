@@ -74,8 +74,8 @@ export declare class MemoryRuntime {
     };
     /** Configured injection character budget. */
     injectionChars(): number;
-    /** Configured staleness TTL in days; `0` disables staleness marking. */
-    staleAfterDays(): number;
+    /** Configured staleness TTL in days for one tier; `0` disables staleness marking there. */
+    staleAfterDaysFor(tier: MemoryTier): number;
     /** The runtime's clock, so injection and diagnostics agree with tests. */
     currentTime(): number;
     /** Project directory resolved for diagnostics and injection. */

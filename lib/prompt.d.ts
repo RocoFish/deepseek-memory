@@ -44,8 +44,8 @@ export interface RenderedMemory {
 export interface RenderMemoryOptions {
     /** Clock used for staleness checks, epoch ms. */
     readonly now?: number;
-    /** TTL in days; `0` or absent disables staleness marking. */
-    readonly staleAfterDays?: number;
+    /** TTL in days, or per-tier TTLs; `0` or absent disables staleness marking. */
+    readonly staleAfterDays?: number | Readonly<Record<MemoryTier, number>>;
     /** Mark and demote non-user-confirmed entries that read like instructions. */
     readonly assessInstructionRisk?: boolean;
 }

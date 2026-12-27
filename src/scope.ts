@@ -56,8 +56,8 @@ export interface ResolutionContext {
   readonly subjects?: readonly string[]
   /** Clock used for staleness checks, epoch ms. Omit to skip staleness demotion. */
   readonly now?: number
-  /** TTL in days; `0` disables it. Only consulted together with `now`. */
-  readonly staleAfterDays?: number
+  /** TTL in days, or per-tier TTLs; `0` disables it. Only consulted together with `now`. */
+  readonly staleAfterDays?: number | Readonly<Record<MemoryTier, number>>
   /** Demote non-user-confirmed cards whose text reads like an instruction. */
   readonly assessInstructionRisk?: boolean
 }
@@ -199,10 +199,15 @@ export function resolveEffective(entries: readonly MemoryEntry[], context: Resol
     else bucket.push(entry)
   }
 
+  const staleSetting = context.staleAfterDays
   const penalty = (entry: MemoryEntry): number => {
     let demotions = 0
-    if (context.now !== undefined && context.staleAfterDays !== undefined
-      && isStaleEntry(entry, context.now, context.staleAfterDays)) demotions += 1
+    if (context.now !== undefined && staleSetting !== undefined) {
+      const ttl = typeof staleSetting === 'number'
+        ? staleSetting
+        : staleSetting[entry.scope === 'project' ? 'project' : 'user']
+      if (isStaleEntry(entry, context.now, ttl)) demotions += 1
+    }
     if (context.assessInstructionRisk === true && isInstructionRisk(entry)) demotions += 1
     return demotions
   }

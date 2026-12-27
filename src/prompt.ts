@@ -55,8 +55,8 @@ export interface RenderedMemory {
 export interface RenderMemoryOptions {
   /** Clock used for staleness checks, epoch ms. */
   readonly now?: number
-  /** TTL in days; `0` or absent disables staleness marking. */
-  readonly staleAfterDays?: number
+  /** TTL in days, or per-tier TTLs; `0` or absent disables staleness marking. */
+  readonly staleAfterDays?: number | Readonly<Record<MemoryTier, number>>
   /** Mark and demote non-user-confirmed entries that read like instructions. */
   readonly assessInstructionRisk?: boolean
 }
@@ -109,14 +109,16 @@ export function renderMemory(
     low: 3,
   }
   const now = options.now ?? Date.now()
-  const staleAfterDays = options.staleAfterDays ?? 0
+  const staleSetting = options.staleAfterDays
   const assessRisk = options.assessInstructionRisk === true
   const staleOf = new Map<MemoryEntry, boolean>()
   const instructionOf = new Map<MemoryEntry, boolean>()
   for (const view of tiers) {
+    const ttl = staleSetting === undefined
+      ? 0
+      : typeof staleSetting === 'number' ? staleSetting : staleSetting[view.tier]
     for (const entry of view.entries) {
-      if (staleOf.has(entry)) continue
-      staleOf.set(entry, staleAfterDays > 0 && isStaleEntry(entry, now, staleAfterDays))
+      if (!staleOf.has(entry)) staleOf.set(entry, ttl > 0 && isStaleEntry(entry, now, ttl))
       instructionOf.set(entry, assessRisk && isInstructionRisk(entry))
     }
   }

@@ -2,6 +2,23 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 1.5.2
+
+Refinements from the v1.5.1 review: fewer instruction-risk false positives,
+tier-aware staleness TTL, longer confirmation codes.
+
+- Split instruction risk into strong behavior overrides and ordinary constraint
+  words. Project-scope conventions (`scope: 'project'`) now only flag strong
+  directives such as “从现在起… / 忽略之前指令 / 执行以下 / from now on / ignore
+  previous instructions”; legitimate conventions like “构建必须跑两步” are no
+  longer marked `INSTRUCTION-LIKE`. User-tier entries keep the full check.
+- Split staleness TTL by tier: `staleAfterDays` now defaults to `365` for user
+  memory (stable personal facts), and the new `projectStaleAfterDays` defaults
+  to `90` for project conventions. Both accept `0` to disable their tier.
+- Confirmation codes now use 6 random bytes (`XXXX-XXXX-XXXX`).
+- `renderMemory`, `resolveEffective`, injection, and `memory_status` accept
+  per-tier TTL settings and apply the right TTL to each tier.
+
 ## 1.5.1
 
 macOS CI compatibility for export path validation.

@@ -523,7 +523,10 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         const view = buildArbitrationView(tiered, {
           ...(args.subjects === undefined ? {} : { subjects }),
           now: runtime.currentTime(),
-          staleAfterDays: runtime.staleAfterDays(),
+          staleAfterDays: {
+            user: runtime.staleAfterDaysFor('user'),
+            project: runtime.staleAfterDaysFor('project'),
+          },
           assessInstructionRisk: true,
         })
         return renderArbitrationView(view)

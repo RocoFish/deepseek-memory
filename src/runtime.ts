@@ -110,10 +110,10 @@ interface PendingConfirmation {
   readonly expiresAt: number
 }
 
-/** A short, unpredictable confirmation code the user must echo back. */
+/** A short, unpredictable confirmation code (6 random bytes) the user must echo back. */
 function newConfirmationCode(): string {
-  const raw = randomBytes(4).toString('hex').toUpperCase()
-  return `${raw.slice(0, 4)}-${raw.slice(4)}`
+  const raw = randomBytes(6).toString('hex').toUpperCase()
+  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`
 }
 
 /** Whether a confirmation code appears as a complete token in user text. */
@@ -296,9 +296,9 @@ export class MemoryRuntime {
     return this.#config.injectChars
   }
 
-  /** Configured staleness TTL in days; `0` disables staleness marking. */
-  staleAfterDays(): number {
-    return this.#config.staleAfterDays
+  /** Configured staleness TTL in days for one tier; `0` disables staleness marking there. */
+  staleAfterDaysFor(tier: MemoryTier): number {
+    return tier === 'project' ? this.#config.projectStaleAfterDays : this.#config.staleAfterDays
   }
 
   /** The runtime's clock, so injection and diagnostics agree with tests. */
@@ -1007,7 +1007,7 @@ export class MemoryRuntime {
           liveOverflow: store.liveOverflow,
           nonInjectableLive: hiddenLive(tier, store),
           budgetOmitted,
-          staleEntries: live.filter(entry => isStaleEntry(entry, now, this.#config.staleAfterDays)).length,
+          staleEntries: live.filter(entry => isStaleEntry(entry, now, this.staleAfterDaysFor(tier))).length,
           instructionLike: live.filter(entry => isInstructionRisk(entry)).length,
           revision: store.revision,
           readable: true,
