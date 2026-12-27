@@ -23,7 +23,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MemoryConfig } from './config.ts'
 import { describeDecision, evaluateGate, type GateDecision } from './gate.ts'
 import { createMemoryUserMessage } from './message.ts'
-import { findUnconfirmedIds, type MemoryRuntime } from './runtime.ts'
+import type { MemoryRuntime } from './runtime.ts'
 import { resolveEffective } from './scope.ts'
 import { MemoryError, type MemoryTier } from './store.ts'
 import {
@@ -495,11 +495,8 @@ export async function consolidateDirect(
         continue
       }
       if (validated.action.op === 'delete' && deps.config.requireConfirmation) {
-        const missing = findUnconfirmedIds(capture.userTexts, [validated.action.id])
-        if (missing.length > 0) {
-          rejected.push(`delete ${validated.action.id}: not confirmed in the current user message`)
-          continue
-        }
+        rejected.push(`delete ${validated.action.id}: destructive deletes need the user's interactive confirmation code; the consolidator run has no interactive user turn`)
+        continue
       }
       actions.push(validated.action)
     }

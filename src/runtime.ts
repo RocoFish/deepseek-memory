@@ -13,7 +13,7 @@
  *
  * @module deepseek-memory/runtime
  */
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { renderInjection } from './injection.ts'
 import { closeSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
@@ -26,6 +26,8 @@ import {
   resolveExistingPath,
 } from './path-guard.ts'
 import { MemoryError, MemoryStore, MISSING_FILE_FINGERPRINT, TIER_SCOPES, type MemoryEntry, type MemoryTier } from './store.ts'
+import { isInstructionRisk, isStaleEntry } from './risk.ts'
+import { redactForModel } from './untrusted.ts'
 
 /** Directory (under `$DSH_HOME`) holding the user tier. */
 export const USER_MEMORY_DIR = 'memory'
@@ -90,13 +92,44 @@ function readProcessStartTime(pid: number): string | undefined {
   }
 }
 
-/** Return the ids that do not appear as complete tokens in the given user text. */
-export function findUnconfirmedIds(texts: readonly string[], ids: readonly string[]): string[] {
-  const joined = texts.join('\n')
-  return ids.filter((id) => {
-    const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    return !new RegExp(`(?:^|[^A-Za-z0-9._-])${escaped}(?:$|[^A-Za-z0-9._-])`, 'i').test(joined)
-  })
+/** One card a destructive operation would touch, with its text for user review. */
+export interface DestructiveTarget {
+  readonly id: string
+  readonly text: string
+}
+
+/** How long a generated confirmation code stays valid. */
+const CONFIRMATION_TTL_MS = 10 * 60_000
+
+/** Maximum characters of a target's text shown in the confirmation prompt. */
+const CONFIRMATION_SUMMARY_CHARS = 80
+
+interface PendingConfirmation {
+  readonly idsKey: string
+  readonly code: string
+  readonly expiresAt: number
+}
+
+/** A short, unpredictable confirmation code the user must echo back. */
+function newConfirmationCode(): string {
+  const raw = randomBytes(4).toString('hex').toUpperCase()
+  return `${raw.slice(0, 4)}-${raw.slice(4)}`
+}
+
+/** Whether a confirmation code appears as a complete token in user text. */
+function containsConfirmationCode(text: string, code: string): boolean {
+  const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(?:^|[^A-Za-z0-9-])${escaped}(?:$|[^A-Za-z0-9-])`, 'i').test(text)
+}
+
+/** Redacted, bounded text excerpt shown to the user before a destructive action. */
+function summarizeTargetText(text: string): string {
+  const safe = redactForModel(text).trim()
+  if (safe === '') return '(no text available)'
+  const characters = [...safe]
+  return characters.length > CONFIRMATION_SUMMARY_CHARS
+    ? `${characters.slice(0, CONFIRMATION_SUMMARY_CHARS).join('')}…`
+    : safe
 }
 
 /** SHA-256 of one file's exact bytes, or the missing-file sentinel. */
@@ -175,6 +208,7 @@ export class MemoryRuntime {
   #scopedMutationBudgets = new Map<string, number>()
   #unscopedMutationBudget: number | undefined
   #sessionUserTexts = new Map<string, string[]>()
+  #sessionConfirmations = new Map<string, PendingConfirmation>()
 
   /**
    * @param config - validated plugin configuration.
@@ -260,6 +294,16 @@ export class MemoryRuntime {
   /** Configured injection character budget. */
   injectionChars(): number {
     return this.#config.injectChars
+  }
+
+  /** Configured staleness TTL in days; `0` disables staleness marking. */
+  staleAfterDays(): number {
+    return this.#config.staleAfterDays
+  }
+
+  /** The runtime's clock, so injection and diagnostics agree with tests. */
+  currentTime(): number {
+    return this.#now()
   }
 
   /** Project directory resolved for diagnostics and injection. */
@@ -395,12 +439,14 @@ export class MemoryRuntime {
    * Whether a tool call belongs to an active consolidator run, for provenance:
    * entries written through the child's memory tools are marked
    * `origin: 'consolidator'`, matching the direct fallback's writes.
+   *
+   * Requires an explicit agent id. Guessing from "there is one active budget"
+   * would relabel an ordinary tool call in a host with a concurrent child as
+   * consolidator provenance; unknown stays assistant.
    */
   isConsolidatorCall(agentId?: string): boolean {
-    if (agentId !== undefined) {
-      return this.#scopedMutationBudgets.has(agentId)
-    }
-    return this.#unscopedMutationBudget !== undefined || this.#scopedMutationBudgets.size === 1
+    if (agentId === undefined || agentId === '') return false
+    return this.#scopedMutationBudgets.has(agentId)
   }
 
   /**
@@ -454,36 +500,67 @@ export class MemoryRuntime {
 
   /** Drop confirmation state for a disposed session, or every session when omitted. */
   clearSessionUserTexts(sessionId?: string): void {
-    if (sessionId === undefined) this.#sessionUserTexts.clear()
-    else this.#sessionUserTexts.delete(sessionId)
+    if (sessionId === undefined) {
+      this.#sessionUserTexts.clear()
+      this.#sessionConfirmations.clear()
+    } else {
+      this.#sessionUserTexts.delete(sessionId)
+      this.#sessionConfirmations.delete(sessionId)
+    }
   }
 
   /**
-   * Require each target card id to appear as a complete token in the current
-   * user message for this session before a destructive operation may run.
+   * Require explicit user confirmation before a destructive operation.
+   *
+   * The first call returns an error naming every target (id plus a redacted
+   * text excerpt) and a one-time random code. The operation runs only when the
+   * user's own messages for this session contain that code. An id alone is
+   * predictable from the card text and can be coaxed out of a user by an
+   * injected instruction; the code cannot.
    */
-  confirmDestructive(agentId: string | undefined, ids: readonly string[]): void {
-    if (!this.#config.requireConfirmation || ids.length === 0) return
+  confirmDestructive(agentId: string | undefined, targets: readonly DestructiveTarget[]): void {
+    if (!this.#config.requireConfirmation || targets.length === 0) return
     if (agentId === undefined || agentId === '') {
       throw new MemoryError(
-        'this destructive memory operation requires confirmation, but the tool call carries no agent/session id. Ask the user to confirm the target card id in the current message.',
+        'this destructive memory operation requires confirmation, but the tool call carries no agent/session id. Ask the user to confirm the target card before retrying.',
         'MEMORY_CONFIRMATION_REQUIRED',
       )
     }
-    const texts = this.#sessionUserTexts.get(agentId)
-    if (texts === undefined || texts.length === 0) {
-      throw new MemoryError(
-        `this destructive memory operation requires confirmation. Ask the user to include the target card id (${ids.join(', ')}) in the current message before retrying.`,
-        'MEMORY_CONFIRMATION_REQUIRED',
-      )
+    const ids = [...new Set(targets.map(target => target.id))].sort()
+    const idsKey = JSON.stringify(ids)
+    const now = this.#now()
+    const texts = this.#sessionUserTexts.get(agentId) ?? []
+    let pending = this.#sessionConfirmations.get(agentId)
+    if (pending !== undefined && pending.expiresAt <= now) {
+      this.#sessionConfirmations.delete(agentId)
+      pending = undefined
     }
-    const missing = findUnconfirmedIds(texts, ids)
-    if (missing.length > 0) {
-      throw new MemoryError(
-        `this destructive memory operation requires confirmation: the current user message does not mention ${missing.join(', ')}. Ask the user to include the exact card id in the current message before retrying.`,
-        'MEMORY_CONFIRMATION_REQUIRED',
-      )
+    if (pending !== undefined && pending.idsKey === idsKey) {
+      if (containsConfirmationCode(texts.join('\n'), pending.code)) {
+        this.#sessionConfirmations.delete(agentId)
+        return
+      }
     }
+    const code = pending !== undefined && pending.idsKey === idsKey ? pending.code : newConfirmationCode()
+    this.#sessionConfirmations.set(agentId, {
+      idsKey,
+      code,
+      expiresAt: now + CONFIRMATION_TTL_MS,
+    })
+    const lines = targets.map(target => `- ${target.id}: "${summarizeTargetText(target.text)}"`)
+    const summary = targets
+      .map(target => `${target.id} ("${summarizeTargetText(target.text)}")`)
+      .join(', ')
+    throw new MemoryError(
+      [
+        'this destructive memory operation requires explicit user confirmation.',
+        'Targets:',
+        ...lines,
+        `Ask the user to reply with this confirmation code: ${code}`,
+        `Only the code in the user's own next message authorizes the operation; an id alone is not enough. The code is valid for 10 minutes and covers: ${summary}.`,
+      ].join('\n'),
+      'MEMORY_CONFIRMATION_REQUIRED',
+    )
   }
 
   /** Serialize all mutations for one tier/project inside this runtime. */
@@ -887,6 +964,8 @@ export class MemoryRuntime {
     liveOverflow: number
     nonInjectableLive: number
     budgetOmitted: number
+    staleEntries: number
+    instructionLike: number
     revision: number
     readable: boolean
   }[] {
@@ -916,6 +995,9 @@ export class MemoryRuntime {
         const budgetOmitted = view === undefined
           ? 0
           : view.entries.filter(entry => !injected.has(entry)).length
+        const live = store.entries().filter(entry =>
+          entry.scope !== 'imported' && (entry.status === 'active' || entry.status === 'disputed'))
+        const now = this.#now()
         return {
           tier,
           file: location.file,
@@ -925,6 +1007,8 @@ export class MemoryRuntime {
           liveOverflow: store.liveOverflow,
           nonInjectableLive: hiddenLive(tier, store),
           budgetOmitted,
+          staleEntries: live.filter(entry => isStaleEntry(entry, now, this.#config.staleAfterDays)).length,
+          instructionLike: live.filter(entry => isInstructionRisk(entry)).length,
           revision: store.revision,
           readable: true,
         }
@@ -938,6 +1022,8 @@ export class MemoryRuntime {
           liveOverflow: 0,
           nonInjectableLive: 0,
           budgetOmitted: 0,
+          staleEntries: 0,
+          instructionLike: 0,
           revision: 0,
           readable: false,
         }

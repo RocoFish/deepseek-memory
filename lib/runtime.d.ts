@@ -20,8 +20,11 @@ export declare const MAX_HISTORY_FILES = 20;
 export declare const MAX_HISTORY_BYTES: number;
 /** Name of the per-tier lock file serializing commits across processes. */
 export declare const LOCK_FILE = ".memory-store.lock";
-/** Return the ids that do not appear as complete tokens in the given user text. */
-export declare function findUnconfirmedIds(texts: readonly string[], ids: readonly string[]): string[];
+/** One card a destructive operation would touch, with its text for user review. */
+export interface DestructiveTarget {
+    readonly id: string;
+    readonly text: string;
+}
 /** One resolved store location. */
 export interface TierLocation {
     readonly tier: MemoryTier;
@@ -71,6 +74,10 @@ export declare class MemoryRuntime {
     };
     /** Configured injection character budget. */
     injectionChars(): number;
+    /** Configured staleness TTL in days; `0` disables staleness marking. */
+    staleAfterDays(): number;
+    /** The runtime's clock, so injection and diagnostics agree with tests. */
+    currentTime(): number;
     /** Project directory resolved for diagnostics and injection. */
     projectDirectoryFor(projectDir?: string | null): string | undefined;
     store(tier: MemoryTier, projectDir?: string | null): MemoryStore;
@@ -109,6 +116,10 @@ export declare class MemoryRuntime {
      * Whether a tool call belongs to an active consolidator run, for provenance:
      * entries written through the child's memory tools are marked
      * `origin: 'consolidator'`, matching the direct fallback's writes.
+     *
+     * Requires an explicit agent id. Guessing from "there is one active budget"
+     * would relabel an ordinary tool call in a host with a concurrent child as
+     * consolidator provenance; unknown stays assistant.
      */
     isConsolidatorCall(agentId?: string): boolean;
     /**
@@ -126,10 +137,15 @@ export declare class MemoryRuntime {
     /** Drop confirmation state for a disposed session, or every session when omitted. */
     clearSessionUserTexts(sessionId?: string): void;
     /**
-     * Require each target card id to appear as a complete token in the current
-     * user message for this session before a destructive operation may run.
+     * Require explicit user confirmation before a destructive operation.
+     *
+     * The first call returns an error naming every target (id plus a redacted
+     * text excerpt) and a one-time random code. The operation runs only when the
+     * user's own messages for this session contain that code. An id alone is
+     * predictable from the card text and can be coaxed out of a user by an
+     * injected instruction; the code cannot.
      */
-    confirmDestructive(agentId: string | undefined, ids: readonly string[]): void;
+    confirmDestructive(agentId: string | undefined, targets: readonly DestructiveTarget[]): void;
     /**
      * Atomically apply and persist one tier's mutation.
      *
@@ -158,6 +174,8 @@ export declare class MemoryRuntime {
         liveOverflow: number;
         nonInjectableLive: number;
         budgetOmitted: number;
+        staleEntries: number;
+        instructionLike: number;
         revision: number;
         readable: boolean;
     }[];

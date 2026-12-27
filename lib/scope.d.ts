@@ -33,6 +33,12 @@ export declare function groupKey(subject: string, key: string): string;
 export interface ResolutionContext {
     /** Subjects in play, e.g. ['deepseek-memory', 'math-modeling']. Matched case-insensitively. */
     readonly subjects?: readonly string[];
+    /** Clock used for staleness checks, epoch ms. Omit to skip staleness demotion. */
+    readonly now?: number;
+    /** TTL in days; `0` disables it. Only consulted together with `now`. */
+    readonly staleAfterDays?: number;
+    /** Demote non-user-confirmed cards whose text reads like an instruction. */
+    readonly assessInstructionRisk?: boolean;
 }
 /** One (subject, key) group after resolution. */
 export interface ResolvedGroup {

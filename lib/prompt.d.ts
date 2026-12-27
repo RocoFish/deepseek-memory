@@ -35,6 +35,19 @@ export interface RenderedMemory {
     readonly omitted: number;
     /** Whether the budget forced any omission. */
     readonly truncated: boolean;
+    /** Injected entries older than the configured TTL. */
+    readonly stale: number;
+    /** Injected non-user-confirmed entries whose text reads like an instruction. */
+    readonly instructionLike: number;
+}
+/** Optional read-side risk assessment for one render. */
+export interface RenderMemoryOptions {
+    /** Clock used for staleness checks, epoch ms. */
+    readonly now?: number;
+    /** TTL in days; `0` or absent disables staleness marking. */
+    readonly staleAfterDays?: number;
+    /** Mark and demote non-user-confirmed entries that read like instructions. */
+    readonly assessInstructionRisk?: boolean;
 }
 /**
  * Render the memory section within a total character budget.
@@ -49,4 +62,4 @@ export interface RenderedMemory {
  * @param budgetChars - maximum code points of the complete section.
  * @returns the section text and what it contains.
  */
-export declare function renderMemory(tiers: readonly TierView[], budgetChars: number): RenderedMemory;
+export declare function renderMemory(tiers: readonly TierView[], budgetChars: number, options?: RenderMemoryOptions): RenderedMemory;
