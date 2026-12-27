@@ -2,6 +2,15 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 1.5.1
+
+macOS CI compatibility for export path validation.
+
+- Export root and destination comparisons now canonicalize system-level path
+  symlinks (macOS `/var` → `/private/var`) before checking containment, while
+  still rejecting planted symlink components below the system prefix.
+- Verified on Windows, Ubuntu, and macOS CI runners.
+
 ## 1.5.0
 
 Follow-up from the v1.4.0 review: bounded poisoning window, injection-side
