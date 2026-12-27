@@ -30,11 +30,18 @@ export interface MemoryConfig {
   /** Maximum characters of memory text injected into one request. */
   readonly injectChars: number
   /**
-   * Entries older than this many days (measured from `lastVerifiedAt`, falling
-   * back to `updatedAt`) are marked stale and ranked one notch lower at
-   * injection and conflict resolution. `0` disables the check.
+   * User-tier entries (stable personal facts) older than this many days
+   * (measured from `lastVerifiedAt`, falling back to `updatedAt`) are marked
+   * stale and ranked one notch lower at injection and conflict resolution.
+   * `0` disables the check for the user tier.
    */
   readonly staleAfterDays: number
+  /**
+   * Project-tier entries (repository conventions) older than this many days
+   * are marked stale and ranked one notch lower. `0` disables the check for
+   * the project tier.
+   */
+  readonly projectStaleAfterDays: number
   /** Register the memory tools for the model. */
   readonly tools: boolean
   /** After-turn consolidation policy. */
@@ -75,7 +82,8 @@ export const DEFAULT_CONFIG: MemoryConfig = {
   maxEntries: 50,
   maxEntryChars: 500,
   injectChars: 8000,
-  staleAfterDays: 90,
+  staleAfterDays: 365,
+  projectStaleAfterDays: 90,
   tools: true,
   consolidation: 'gated',
   minTurnsBetweenRuns: 1,
@@ -160,6 +168,7 @@ export function resolveConfig(raw: unknown): MemoryConfig {
     maxEntryChars: positive(input.maxEntryChars, DEFAULT_CONFIG.maxEntryChars, 16, LIMITS.maxEntryChars),
     injectChars: positive(input.injectChars, DEFAULT_CONFIG.injectChars, 0, LIMITS.injectChars),
     staleAfterDays: nonNegative(input.staleAfterDays, DEFAULT_CONFIG.staleAfterDays, LIMITS.staleAfterDays),
+    projectStaleAfterDays: nonNegative(input.projectStaleAfterDays, DEFAULT_CONFIG.projectStaleAfterDays, LIMITS.staleAfterDays),
     tools: booleanOption(input.tools, DEFAULT_CONFIG.tools),
     consolidation: input.consolidation === 'off' || input.consolidation === 'always'
       ? input.consolidation

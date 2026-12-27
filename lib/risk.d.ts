@@ -13,12 +13,21 @@
 import type { MemoryEntry } from './store.ts';
 /** Milliseconds in one day, for the TTL configuration. */
 export declare const DAY_MS = 86400000;
-/** Whether text reads like an instruction rather than a plain fact. */
-export declare function looksLikeInstruction(text: string): boolean;
+/** Options for {@link looksLikeInstruction}. */
+export interface InstructionRiskOptions {
+    /** Ignore ordinary constraint words and only match behavior overrides. */
+    readonly relaxConstraints?: boolean;
+}
+/**
+ * Whether text reads like an instruction rather than a plain fact.
+ * With `relaxConstraints`, ordinary constraint words alone do not count.
+ */
+export declare function looksLikeInstruction(text: string, options?: InstructionRiskOptions): boolean;
 /**
  * Whether an entry deserves the instruction-like caution marker. Cards the
  * user explicitly confirmed are exempt: that confirmation is the ruling the
- * marker is meant to ask for.
+ * marker is meant to ask for. Project-scope conventions relax plain constraint
+ * words; strong behavior overrides still flag them.
  */
 export declare function isInstructionRisk(entry: MemoryEntry): boolean;
 /** The timestamp an entry's freshness is measured from. */

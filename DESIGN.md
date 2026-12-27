@@ -104,10 +104,13 @@ independent redaction as a second defence. Wrapper tags are stripped from entry 
 transcripts before wrapping, so neither can forge a closing tag. Export writes
 are confined to the export root, refuse symlinks and existing files, and
 exclude personal memory by default. Injected lines also show the write date for
-`consolidator`/`import` entries; entries older than `staleAfterDays` are marked
-`STALE` and lose one confidence notch in conflict resolution; non-user-confirmed
-entries that read like directives are marked `INSTRUCTION-LIKE` and demoted the
-same way. These are caution labels and ordering changes only — no entry is
+`consolidator`/`import` entries; entries older than their tier TTL (user
+`staleAfterDays` default 365 days, project `projectStaleAfterDays` default 90
+days) are marked `STALE` and lose one confidence notch in conflict resolution;
+non-user-confirmed entries that read like directives are marked
+`INSTRUCTION-LIKE` and demoted the same way. Project entries only match strong
+directives or behavior overrides, not ordinary constraint words (must, never,
+always). These are caution labels and ordering changes only — no entry is
 deleted or rewritten. Confirmation requires the user to reply with a one-time
 random code bound to the session and target set, alongside a redacted text
 excerpt; the predictable card id alone is no longer sufficient.

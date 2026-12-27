@@ -29,7 +29,10 @@ export function effectiveTierViews(
     resolveEffective(eligible, {
       ...(subjects === undefined ? {} : { subjects }),
       now,
-      staleAfterDays: runtime.staleAfterDays(),
+      staleAfterDays: {
+        user: runtime.staleAfterDaysFor('user'),
+        project: runtime.staleAfterDaysFor('project'),
+      },
       assessInstructionRisk: true,
     }).groups.map(group => group.effective),
   )
@@ -53,7 +56,10 @@ export function renderInjection(
     views,
     rendered: renderMemory(views, budgetChars, {
       now,
-      staleAfterDays: runtime.staleAfterDays(),
+      staleAfterDays: {
+        user: runtime.staleAfterDaysFor('user'),
+        project: runtime.staleAfterDaysFor('project'),
+      },
       assessInstructionRisk: true,
     }),
   }
