@@ -33,6 +33,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path'
 import type { ArbitrationView } from './arbitrate.ts'
 import type { MemoryEntry, MemoryScope } from './store.ts'
 import { MemoryError, STORE_FORMAT } from './store.ts'
+import { resolveExistingPath } from './path-guard.ts'
 import { redactSecrets, type SecretReport as RedactionReport } from './secrets.ts'
 export { redactSecrets } from './secrets.ts'
 export type { SecretReport as RedactionReport } from './secrets.ts'
@@ -351,6 +352,11 @@ function assertNoSymlinkAncestors(target: string): void {
     const stat = lstatSync(component, { throwIfNoEntry: false })
     if (stat === undefined) break
     if (stat.isSymbolicLink()) {
+      // macOS ships `/var` and `/tmp` as root-level symlinks into `/private`;
+      // creating a top-level symlink requires root, so only deeper links are a
+      // plantable escape. Everything below the system prefix still fails.
+      const systemRootLink = process.platform !== 'win32' && dirname(component) === '/'
+      if (systemRootLink) continue
       throw new MemoryError(
         `export path ${resolved} contains a symbolic link at ${component}; refusing to follow it.`,
         'MEMORY_EXPORT_DEST',
@@ -367,18 +373,23 @@ function assertNoSymlinkAncestors(target: string): void {
 
 /** Check that a target directory is a real (possibly not-yet-created) path inside root with no symlink components. */
 export function assertExportTarget(dir: string, root: string, requireEmpty: boolean): void {
-  const resolvedRoot = resolve(root)
-  const resolvedDir = resolve(dir)
-  if (resolvedDir === resolvedRoot || !resolvedDir.startsWith(resolvedRoot + sep)) {
+  // Compare canonical paths so a caller spelling the same location through a
+  // system symlink (macOS `/var` → `/private/var`) still lands inside root,
+  // while the raw walk below still rejects any planted component symlink.
+  const rawRoot = resolve(root)
+  const rootStat = lstatSync(rawRoot, { throwIfNoEntry: false })
+  if (rootStat !== undefined && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
     throw new MemoryError(
-      `export destination ${resolvedDir} must be a directory inside the export root ${resolvedRoot}. Omit "dest" to use a fresh default export directory.`,
+      `the export root ${rawRoot} must be a real directory, not a symlink or file. Remove it or point it back inside the snapshots root.`,
       'MEMORY_EXPORT_DEST',
     )
   }
-  const rootStat = lstatSync(resolvedRoot, { throwIfNoEntry: false })
-  if (rootStat !== undefined && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
+  assertNoSymlinkAncestors(resolve(dir))
+  const resolvedRoot = resolveExistingPath(rawRoot)
+  const resolvedDir = resolveExistingPath(dir)
+  if (resolvedDir === resolvedRoot || !resolvedDir.startsWith(resolvedRoot + sep)) {
     throw new MemoryError(
-      `the export root ${resolvedRoot} must be a real directory, not a symlink or file. Remove it or point it back inside the snapshots root.`,
+      `export destination ${resolvedDir} must be a directory inside the export root ${resolvedRoot}. Omit "dest" to use a fresh default export directory.`,
       'MEMORY_EXPORT_DEST',
     )
   }
