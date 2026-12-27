@@ -269,13 +269,11 @@ async function start(handle: ReturnType<typeof makeCtx>, config = configFixture(
   }
 }
 
-test('the plugin declares no hard inject dependencies, so missing services degrade instead of blocking load', () => {
-  // In Cordis 4.2.1, `inject` is a hard requirement list (the plugin does not
-  // load while any service is missing), while `ctx.get()` reads a service
-  // without an inject requirement. This plugin resolves services with guarded
-  // `ctx.get()` calls so it can still inject without tools, or register tools
-  // without systemPrompt.
-  assert.deepEqual(plugin.inject, [])
+test('the plugin injects tools and systemPrompt as required Cordis services', () => {
+  // Cordis 4.3 only returns ACTIVE service providers from `ctx.get()`. Without
+  // `inject`, apply ran before tools/systemPrompt were active and silently
+  // skipped registration; the plugin now requires both core services.
+  assert.deepEqual(plugin.inject, ['tools', 'systemPrompt'])
 })
 
 test('apply registers the memory tools and the prompt section', async () => {
@@ -707,7 +705,10 @@ test('a turn that closes while consolidation is running is queued and run afterw
   } finally { started.restore(); started.dispose(); handle.cleanup() }
 })
 
-test('missing tools and systemPrompt services degrade the plugin instead of blocking load', async () => {
+test('direct apply outside Cordis guards missing required services defensively', async () => {
+  // Real Cordis keeps the fiber PENDING via `inject` until both services are
+  // ACTIVE (covered in cordis-integration.test.ts). Direct apply invocation
+  // still warns and does not throw when the required services are absent.
   const handle = makeCtx({ omit: ['tools', 'systemPrompt'] })
   const started = await start(handle)
   try {
@@ -791,5 +792,17 @@ test('two sessions with different project directories inject and write their own
     // Writing to A again after B's write must not trip MEMORY_STORE_STALE.
     await add.execute({ text: 'PROJECT_A_SECOND', tier: 'project' }, ctxA)
     assert.match(handle.renderSection({ session: { id: 'session-a', header: { cwd: dirA } } }), /PROJECT_A_SECOND/)
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('memory_status reports service reachability', async () => {
+  const handle = makeCtx({ omit: ['llm', 'subagents'] })
+  const started = await start(handle)
+  try {
+    const definition = handle.registered.find(tool => tool.name === 'memory_status') as unknown as {
+      execute(args: unknown, exec: unknown): Promise<unknown>
+    }
+    const status = String(await definition.execute({}, undefined))
+    assert.match(status, /services: tools=available, systemPrompt=available, llm=unavailable, subagents=unavailable/)
   } finally { started.restore(); started.dispose(); handle.cleanup() }
 })

@@ -377,13 +377,14 @@ confidence、再按新旧裁决——败者以 **shadowed** 身份留在库里�
 有五条约束塑造了这个实现，改动前值得先知道。记忆模型本身——存什么、为什么——的
 推理见 [DESIGN.zh.md](DESIGN.zh.md)。
 
-**1. `inject` 在 Cordis 中是硬依赖列表，`ctx.get()` 才是带守卫的查找。** 在
-Cordis 4.2.1 中，声明 `inject: ['tools']` 的插件在 `tools` 不可用时根本不会加载；
-而 `ctx.get('tools')` 读取服务不需要 inject 声明。因此本插件导出 `inject: []`，
-`tools`、`systemPrompt`、`llm`、`subagents` 全部通过带守卫的 `ctx.get()` 解析：缺
-`systemPrompt` 时工具仍可用，缺 `tools` 时注入仍可用，缺 `subagents`/`llm` 时整理
-降级。代价是每个可选能力都需要明确的加载期告警和降级路径，相关行为由
-`tests/wiring.test.ts` 覆盖。
+**1. `inject` 在 Cordis 中是硬依赖列表。** 在 Cordis 4.3 中，`ctx.get(name)` 默认
+只返回 provider fiber 已 ACTIVE 的服务实现，因此在 `tools`/`systemPrompt` 尚未就绪
+时执行 apply 会让插件表面健康但什么都不注册。本插件因此导出
+`inject: ['tools', 'systemPrompt']`：Cordis 在这两个 DSH 0.4 核心服务 ACTIVE 之前
+让 fiber 保持 PENDING，就绪后才执行 `apply`。`llm` 与 `subagents` 仍是可选服务，在每次
+整理调用点解析，缺失时只降级整理路径，迟到或重载的 provider 会自动恢复。
+`memory_status` 会报告四个服务的当前可达性；真实 Cordis 的门控与重载行为由
+`tests/cordis-integration.test.ts` 覆盖。
 
 **2. 没有万能的 `plugin` 消息来源。** `MessageSourceMap` 是可合并扩展的联合类型，
 每个生产者**在自己的模块里声明自己的 `kind`**。写 `{ kind: 'plugin', plugin: 'x' }`
@@ -405,8 +406,10 @@ serial 且被 await 的监听器，在那里整理会给**每一轮**都加上�
 devDependencies 供类型检查和等价比对测试使用——但 `lib/` 里没有任何一处 import 它们，这正是
 profile 安装能工作的前提。详见下文“产物自包含”。
 
-**5. `ctx.get` 只在 `apply` 时读一次。** 与其说是要绕开的约束，不如说是要记住的事实：解析器
-只读一次服务，所以插件需要的每个服务都必须列进 `inject`，不可能之后再发现。
+**5. 必需服务走 `inject`，可选服务按调用点解析。** `tools` 和 `systemPrompt` 由
+Cordis `inject` 门控；`llm` 和 `subagents` 在真正开始整理时通过 `ctx.get()` 读取，
+所以之后才 ACTIVE 或重载的 provider 会被重新拾取；同时跟踪服务引用，provider 重载时
+清除 child 路径的不可用 latch。
 
 ### 两层记忆的位置从哪里来
 

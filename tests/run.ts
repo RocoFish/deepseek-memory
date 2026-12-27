@@ -23,6 +23,7 @@ import './runtime.test.ts'
 import './consolidate.test.ts'
 import './subagent.test.ts'
 import './wiring.test.ts'
+import './cordis-integration.test.ts'
 // Compares the vendored tool helper against the real SDK one; needs the
 // resolution hook, so it is most meaningful under `npm run test:sandbox`.
 import './define.test.ts'

@@ -18,5 +18,12 @@ export interface MemoryDiagnostics {
     readonly home: string | undefined;
     /** The project directory in effect when the plugin loaded. */
     readonly projectDir: string | undefined;
+    /** Current service reachability, evaluated when `memory_status` runs. */
+    readonly services?: () => {
+        readonly tools: boolean;
+        readonly systemPrompt: boolean;
+        readonly llm: boolean;
+        readonly subagents: boolean;
+    };
 }
 export declare function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDiagnostics): ToolDefinition[];

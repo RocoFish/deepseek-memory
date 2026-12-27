@@ -487,15 +487,16 @@ Five constraints shaped this implementation and are worth knowing before changin
 it. For the reasoning behind the memory model itself — what gets stored and why —
 see [DESIGN.md](DESIGN.md).
 
-**1. `inject` is a hard dependency list in Cordis — `ctx.get()` is the guarded
-lookup.** In Cordis 4.2.1 a plugin with `inject: ['tools']` does not load at all
-while `tools` is unavailable, whereas `ctx.get('tools')` reads a service without
-an inject requirement. This plugin therefore exports `inject: []` and resolves
-`tools`, `systemPrompt`, `llm`, and `subagents` through guarded `ctx.get()`
-lookups: missing `systemPrompt` leaves tools working, missing `tools` leaves
-injection working, and missing `subagents`/`llm` degrades consolidation. The
-tradeoff is that each optional capability has an explicit load-time warning and
-degradation path, covered in `tests/wiring.test.ts`.
+**1. `inject` is a hard dependency list in Cordis.** In Cordis 4.3 `ctx.get(name)`
+only returns implementations whose provider fiber is already ACTIVE, so applying
+before `tools`/`systemPrompt` are active made the plugin look healthy while
+registering nothing. This plugin therefore exports
+`inject: ['tools', 'systemPrompt']`: Cordis keeps the fiber PENDING until both
+core DSH 0.4 services are active, then runs `apply`. `llm` and `subagents` remain
+optional and are resolved at each consolidation call site, so missing ones simply
+degrade consolidation and late or reloaded providers recover automatically.
+`memory_status` reports the current reachability of all four services, and real
+Cordis gating/reload behavior is covered in `tests/cordis-integration.test.ts`.
 
 **2. There is no catch-all `plugin` message source.** `MessageSourceMap` is a
 merge-extensible sum type; each producer declares its own `kind` in its own module.
@@ -520,9 +521,11 @@ for version agreement and `devDependencies` for the types and for the equivalenc
 suite — but nothing in `lib/` imports one, which is what makes a profile install work
 at all. See "The built output is self-contained" below.
 
-**5. `ctx.get` reads once, at `apply` time.** Not a constraint to design around so
-much as one to remember: the resolvers read their services once, so every service the
-plugin needs must be listed in `inject` and cannot be discovered later.
+**5. Required services go through `inject`; optional ones are resolved per call.**
+`tools` and `systemPrompt` are gated by Cordis `inject`. `llm` and `subagents`
+are read through `ctx.get()` when a consolidation actually runs, so a provider
+that becomes active or reloads later is picked up; the service reference is
+tracked so a provider reload also clears the child-path unavailable latch.
 
 ### Where the two tiers get their location
 
