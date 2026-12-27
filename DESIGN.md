@@ -126,8 +126,9 @@ and correctness here is held by tests, not convention.
 runs as a child agent whose only tools are `memory_*`; everything else is
 removed from its prompt and refused at execution. When no child can run, the
 failure-closed fallback is a direct model request with no tools at all, returning
-a validated JSON change set. A child's receipt is checked against actual store
-revisions, not trusted.
+a validated JSON change set. DSH 0.4 removed structured subagent output, so the
+child's receipt rides in its final assistant text as a JSON object; it is still
+checked against actual store revisions, not trusted.
 
 **Why:** anyone who can steer a conversation has a channel into the store,
 because recording what was said is the consolidator's job. The design therefore

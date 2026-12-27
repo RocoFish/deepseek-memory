@@ -6,7 +6,7 @@
  * agent with its own context and its own narrowed authority". Using it buys three
  * things a hand-rolled single request cannot:
  *
- * - **Real narrowing.** DSH 0.3's `startActivation()` has no per-request
+ * - **Real narrowing.** DSH 0.4's `startActivation()` has no per-request
  *   `toolFilter`; the plugin reserves the child id and narrows the child in the
  *   serial `agent/created` hook with a child-scoped `tools.restrict({ allow:
  *   [memory_*] })` and a persona section. Every other tool disappears from the
@@ -14,8 +14,10 @@
  *   write the repository no matter what the transcript talks it into.
  * - **No parent history.** The child starts fresh, so consolidation never inflates
  *   the main conversation's tokens, and a noisy turn cannot leak into it.
- * - **A structured receipt.** `outputSchema` makes the child return a report the
- *   plugin can compare against what actually changed.
+ * - **A text receipt.** DSH 0.4 removed the subagent `outputSchema` option, so
+ *   the persona asks the child to end with a JSON `{summary, changed}` object in
+ *   its final assistant message; the plugin parses that text and still compares
+ *   store revisions to decide whether anything actually changed.
  *
  * The child writes the store through the plugin's own registered memory tools, so
  * every ceiling and every teaching error still applies. That is why the plugin
@@ -84,19 +86,19 @@ export const MEMORY_TOOL_NAMES = [
  * with one documented request shape, so it needs neither a hard dependency on the
  * subagent package nor the ability to configure anything else about the child.
  *
- * DSH 0.3 removed the per-request `toolFilter`/`persona` narrowing from the
- * subagent start path and now establishes local children through
- * `startActivation()`. The plugin keeps the same "memory tools only" guarantee
- * without relying on per-request narrowing: it reserves the child id before
- * starting, watches the serial `agent/created` event for that exact child, and
- * applies `tools.restrict({ allow: [memory_*] })` plus a child-scoped persona
- * section to the child's own context before its first prompt assembly. If the
- * child cannot be narrowed that way, its creation is rejected and the run fails
- * closed. `start()` remains optional for hosts from the 0.2 line.
+ * DSH 0.4 keeps the `startActivation()` entry point and establishes local
+ * children there rather than accepting per-request `toolFilter`/`persona`. The
+ * plugin keeps the "memory tools only" guarantee without relying on per-request
+ * narrowing: it reserves the child id before starting, watches the serial
+ * `agent/created` event for that exact child, and applies
+ * `tools.restrict({ allow: [memory_*] })` plus a child-scoped persona section
+ * to the child's own context before its first prompt assembly. If the child
+ * cannot be narrowed that way, its creation is rejected and the run fails
+ * closed.
  */
 export interface SubagentConsolidator {
   /**
-   * DSH 0.3 activation entry point. Local providers (spawn/fork) support a
+   * DSH 0.4 activation entry point. Local providers (spawn/fork) support a
    * caller-reserved child id, which is what lets the `agent/created` hook
    * identify and narrow this exact child.
    */
@@ -108,11 +110,10 @@ export interface SubagentConsolidator {
 /**
  * Whether the host offers a subagent entry point this plugin can narrow.
  *
- * `startActivation` is DSH 0.3's surface; the plugin narrows that child through
- * the `agent/created` hook in `index.ts`. `start` is the legacy 0.2 surface
- * whose request still accepted `toolFilter`/`persona`. Hosts with neither fall
- * back to the direct model path (a bare `llm.stream()` with no tools), which is
- * safe by construction.
+ * `startActivation` is DSH 0.4's surface; the plugin narrows that child through
+ * the `agent/created` hook in `index.ts`. Hosts without it fall back to the
+ * direct model path (a bare `llm.stream()` with no tools), which is safe by
+ * construction.
  */
 export function canNarrowChildren(subagents: SubagentConsolidator | undefined, providerName?: string): boolean {
   if (typeof subagents?.startActivation !== 'function') return false
@@ -144,10 +145,7 @@ export interface ChildRegistry {
   reserve(): ChildReservation
 }
 
-/** The tool DSH 0.3 attaches to a child started with `outputSchema`. */
-export const STRUCTURED_OUTPUT_TOOL = 'structured_output'
-
-/** Section name of the deployment persona prefix in DSH 0.3's system prompt. */
+/** Section name of the deployment persona prefix in DSH 0.4's system prompt. */
 export const PERSONA_PREFIX_SECTION = 'deployment:persona-prefix'
 
 /**
@@ -155,11 +153,9 @@ export const PERSONA_PREFIX_SECTION = 'deployment:persona-prefix'
  * consolidator persona, using the child's own scoped context.
  *
  * Called from the serial `agent/created` listener before the child's first
- * prompt assembly. Tools registered by the child itself (notably
- * `structured_output`, attached by the subagent runtime for `outputSchema`) are
- * own-scope registrations and remain visible; every inherited tool is dropped
- * unless it is a memory tool. A throw rejects child creation and is the
- * fail-closed path.
+ * prompt assembly. Tools registered by the child itself are own-scope
+ * registrations and remain visible; every inherited tool is dropped unless it
+ * is a memory tool. A throw rejects child creation and is the fail-closed path.
  * @param agent - the newly created agent record from the `agent/created` payload.
  */
 export function narrowConsolidatorChild(agent: unknown): void {
@@ -202,9 +198,13 @@ function childService<T>(ctx: unknown, name: string): T | undefined {
   return undefined
 }
 
-/** The run handle this plugin uses. Mirrors `SubagentRun`. */
+/** The run handle this plugin uses. Mirrors `SubagentRun` / `SubagentActivation` in DSH 0.4. */
 export interface SubagentRunLike {
-  readonly result: Promise<{ readonly stopReason: string; readonly structured?: unknown; readonly diagnostic?: string }>
+  readonly result: Promise<{
+    readonly stopReason: string
+    readonly output: readonly ContentBlock[]
+    readonly diagnostic?: string
+  }>
   dispose(): void | Promise<void>
 }
 
@@ -273,7 +273,9 @@ Rules:
 - Call memory_list first if you need the current entries and their ids.
 - You have no other tools. If a change needs the filesystem or a command, it does not belong in memory.
 
-When you are done, report what you changed.`
+When you are done, reply with ONLY a JSON object of this exact shape and nothing else:
+{"summary":"one sentence describing what changed, or no change","changed":true}
+Set "changed" to false when you made no change.`
 
 /** What one child run did. */
 export interface ChildConsolidationOutcome {
@@ -304,6 +306,8 @@ function renderPrompt(transcript: string, store: string): ContentBlock[] {
       '',
       '## The turn that just ended',
       wrapUntrusted('A completed conversation turn:', transcript, DATA_NOTE),
+      '',
+      'When you are done, reply with ONLY {"summary":"...","changed":true|false} and nothing else.',
     ].join('\n'),
   }]
 }
@@ -373,13 +377,55 @@ function awaitChildResult<T>(
   })
 }
 
-/** Read the `summary`/`changed` pair out of whatever the child returned. */
-function readReceipt(structured: unknown): { summary: string; changed: boolean } {
-  if (structured === null || typeof structured !== 'object') return { summary: '', changed: false }
-  const record = structured as Record<string, unknown>
+/** Join the child's final assistant output text blocks. */
+function outputText(output: readonly ContentBlock[]): string {
+  if (!Array.isArray(output)) return ''
+  return output
+    .map((block) => {
+      if (block === null || typeof block !== 'object') return ''
+      const typed = block as { type?: unknown; text?: unknown }
+      return typed.type === 'text' && typeof typed.text === 'string' ? typed.text : ''
+    })
+    .filter(part => part !== '')
+    .join('\n')
+    .trim()
+}
+
+/** Extract the first JSON object from a reply, tolerating a fenced block. */
+function parseJsonObject(reply: string): unknown {
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/.exec(reply)
+  const candidate = (fenced?.[1] ?? reply).trim()
+  const start = candidate.indexOf('{')
+  const end = candidate.lastIndexOf('}')
+  if (start === -1 || end <= start) return undefined
+  try {
+    return JSON.parse(candidate.slice(start, end + 1))
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Read the `summary`/`changed` pair from the child's final assistant output.
+ *
+ * DSH 0.4 removed structured subagent results, so the receipt is text the
+ * persona asks for. A reply that cannot be parsed degrades to a clipped text
+ * summary with `changed: false`; the store revision comparison remains the
+ * authority on whether anything was actually written.
+ */
+function readReceipt(output: readonly ContentBlock[]): { summary: string; changed: boolean } {
+  const text = outputText(output)
+  const parsed = parseJsonObject(text)
+  if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const record = parsed as Record<string, unknown>
+    return {
+      summary: typeof record['summary'] === 'string' ? record['summary'] : '',
+      changed: record['changed'] === true,
+    }
+  }
   return {
-    summary: typeof record['summary'] === 'string' ? record['summary'] : '',
-    changed: record['changed'] === true,
+    summary: [...text].slice(0, 200).join(''),
+    changed: false,
   }
 }
 
@@ -410,7 +456,7 @@ export async function runChildConsolidation(
     readonly maxMutations: number
     /**
      * Reservations shared with the plugin's `agent/created` listener. Required
-     * for the DSH 0.3 `startActivation` path: the child is started under a
+     * for the DSH 0.4 `startActivation` path: the child is started under a
      * reserved child id and the run refuses to continue unless that exact child
      * was narrowed.
      */
@@ -433,10 +479,10 @@ export async function runChildConsolidation(
 
   const startActivation = deps.subagents.startActivation
   if (typeof startActivation !== 'function') {
-    throw new ChildUnavailableError('this DSH build exposes no startActivation(); a 0.3.x child cannot be started')
+    throw new ChildUnavailableError('this DSH build exposes no startActivation(); a 0.4.x child cannot be started')
   }
   if (input.registry === undefined) {
-    throw new ChildUnavailableError('the DSH 0.3 child cannot be narrowed without a child-id registry; refusing to start an un-narrowed child')
+    throw new ChildUnavailableError('the DSH 0.4 child cannot be narrowed without a child-id registry; refusing to start an un-narrowed child')
   }
 
   // Gate every mutating memory-tool call the child makes, so an injected turn
@@ -465,7 +511,6 @@ export async function runChildConsolidation(
       // Caller delivery: the result returns to this plugin without a
       // completion notice being injected into the user's conversation.
       delivery: 'caller',
-      outputSchema: CONSOLIDATION_OUTPUT_SCHEMA,
     }
     const startPromise = startActivation.call(deps.subagents, request)
     const startTimeout = deadline === undefined ? input.timeoutMs : Math.max(0, deadline - Date.now())
@@ -530,7 +575,7 @@ export async function runChildConsolidation(
     const revisionAfter = deps.runtime.enabledTiers(projectDir)
       .reduce((sum, tier) => sum + deps.runtime.store(tier, projectDir).revision, 0)
     const entriesAfter = totalEntries(deps.runtime, projectDir)
-    const receipt = readReceipt(result.structured)
+    const receipt = readReceipt(result.output)
     const changed = revisionAfter !== revisionBefore || entriesAfter !== entriesBefore
 
     if (receipt.changed && !changed) {

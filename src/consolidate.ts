@@ -143,7 +143,7 @@ async function requestProposal(
       }
       continue
     }
-    // DSH 0.3 raw stream protocol: typed chunks ({type:'text-delta',text} and
+    // DSH 0.4 raw stream protocol: typed chunks ({type:'text-delta',text} and
     // {type:'block-end',block}), with a terminal finish chunk.
     if (typed.type === 'text-delta') {
       if (typeof typed.text === 'string') {
@@ -165,7 +165,7 @@ async function requestProposal(
       }
       continue
     }
-    // DSH 0.2 legacy shape: { delta: { content: string | text-block[] } }.
+    // Tolerate older providers that emit { delta: { content: string | text-block[] } }.
     const delta = (typed.delta as { content?: unknown } | undefined)?.content
     if (typeof delta === 'string') {
       text += delta
@@ -419,7 +419,7 @@ export interface ConsolidatorDeps {
     readonly timeoutMs: number
     /**
      * Child-id reservations shared with the plugin's `agent/created` listener,
-     * used by DSH 0.3's startActivation path to identify and narrow the child.
+     * used by DSH 0.4's startActivation path to identify and narrow the child.
      */
     readonly registry?: ChildRegistry
   }

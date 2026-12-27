@@ -37,7 +37,7 @@ test('non-numeric junk is ignored as before', () => {
   assert.equal(config.injectChars, 8_000)
 })
 
-test('the default consolidator provider is the DSH 0.3 spawn provider', () => {
+test('the default consolidator provider is the DSH 0.4 spawn provider', () => {
   assert.equal(resolveConfig({}).consolidationSubagentProvider, 'spawn')
 })
 
