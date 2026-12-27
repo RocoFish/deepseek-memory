@@ -6,13 +6,15 @@
  *
  * ## `inject` is a hard dependency list in Cordis
  *
- * In Cordis 4.2.1 `inject` names services the plugin *requires*: while any is
- * unavailable the plugin does not load at all. `ctx.get(name)`, by contrast,
- * reads a service without an inject requirement. Since this plugin is designed
- * to degrade (injection-only without tools, tools-only without systemPrompt,
- * fallback without subagents), it declares no hard inject dependencies and
- * resolves every service through guarded `ctx.get` lookups. Missing services
- * therefore produce the documented degradation instead of preventing load.
+ * In Cordis 4.3 `inject` names services the plugin *requires*: while any is
+ * unavailable the plugin stays PENDING and does not run `apply`. `ctx.get(name)`
+ * only returns implementations whose provider fiber is already ACTIVE, so
+ * reading required services at apply time without declaring them made the
+ * plugin look healthy while registering nothing. This plugin therefore requires
+ * `tools` and `systemPrompt` in `inject`; both are core DSH 0.4 services.
+ * `llm` and `subagents` stay optional and are resolved at each consolidation
+ * call site, so a late or reloaded provider recovers automatically and missing
+ * ones degrade only consolidation.
  *
  * @module deepseek-memory
  */
@@ -51,14 +53,14 @@ const DSH_DIR_NAME = '.dsh'
 export const name = 'memory'
 
 /**
- * Services this plugin must be able to reach.
+ * Services Cordis must have ACTIVE before this plugin loads.
  *
- * See the module doc: an empty `inject` leaves the whole service registry
- * unreachable, which makes the plugin inert while looking healthy. Only the two
- * services it exists to use are named; `llm` and `subagents` stay optional and
- * are resolved at point of use so their absence degrades rather than disables.
+ * `tools` and `systemPrompt` are required: without them the plugin cannot
+ * register the memory tools or the memory prompt section. Cordis keeps the
+ * fiber PENDING while either provider is unavailable. `llm` and `subagents`
+ * stay optional and are resolved at each consolidation call site.
  */
-export const inject: string[] = []
+export const inject: string[] = ['tools', 'systemPrompt']
 
 /** Per-session turn capture, accumulated from `session/event`. */
 interface TurnState {
@@ -341,6 +343,12 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
         homeSource: homeResolution.source,
         home: homeResolution.home,
         projectDir: hostCwd,
+        services: () => ({
+          tools: safeGet('tools') !== undefined,
+          systemPrompt: safeGet<SystemPrompt>('systemPrompt') !== undefined,
+          llm: currentLlm() !== undefined,
+          subagents: currentSubagents() !== undefined,
+        }),
       })
       for (const definition of definitions) {
         const ok = register(`tool ${definition.name}`, () => ctx.effect(
@@ -408,30 +416,51 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
     }
   }))
 
-  const llm = safeGet<LlmRuntime>('llm')
-  if (config.consolidation !== 'off' && (llm === undefined || llm === null)) {
-    warn('llm service is absent: the fallback consolidation path is unavailable')
+  /** Optional model service, read at each consolidation call so late providers work. */
+  const currentLlm = (): LlmRuntime | undefined => {
+    const value = safeGet<LlmRuntime>('llm')
+    return value === null ? undefined : value
+  }
+  /** Optional subagent service, read at each consolidation call so late providers work. */
+  const currentSubagents = (): SubagentConsolidator | undefined => {
+    const value = safeGet<SubagentConsolidator>('subagents')
+    return value === null ? undefined : value
   }
 
-  const subagents = safeGet<SubagentConsolidator>('subagents')
-  if (config.consolidation !== 'off' && subagents === undefined) {
-    warn('subagents service is absent: consolidation falls back to a direct model request (when a model route is configured or learned)')
+  let lastSubagents: SubagentConsolidator | undefined
+  let childUnavailableProvider: string | undefined
+  const observeSubagents = (): SubagentConsolidator | undefined => {
+    const current = currentSubagents()
+    if (current !== lastSubagents) {
+      lastSubagents = current
+      // A reloaded provider gets a fresh chance to run the child path.
+      childUnavailableProvider = undefined
+    }
+    return current
+  }
+
+  const initialLlm = currentLlm()
+  if (config.consolidation !== 'off' && initialLlm === undefined) {
+    warn('llm service is absent at load: the fallback consolidation path will resolve it again when available')
+  }
+  const initialSubagents = observeSubagents()
+  if (config.consolidation !== 'off' && initialSubagents === undefined) {
+    warn('subagents service is absent at load: consolidation will resolve it again and otherwise fall back to a direct model request')
   }
   // A host that exposes no `startActivation()` (DSH 0.4's entry point), or
   // whose configured provider is non-local, cannot run a narrowed child; say so
   // once at load and use the tool-less direct model path instead.
-  const providerCanRunChild = subagents !== undefined
-    && canNarrowChildren(subagents, config.consolidationSubagentProvider)
-  if (config.consolidation !== 'off' && subagents !== undefined && !providerCanRunChild) {
+  const providerCanRunChild = initialSubagents !== undefined
+    && canNarrowChildren(initialSubagents, config.consolidationSubagentProvider)
+  if (config.consolidation !== 'off' && initialSubagents !== undefined && !providerCanRunChild) {
     warn(`subagent provider "${config.consolidationSubagentProvider}" is unavailable or not a local continuable provider; consolidation uses the direct model path (when a model route is configured or learned)`)
   }
   const fallbackWillBeUsed = !providerCanRunChild || !childToolsReady
-  if (config.consolidation !== 'off' && fallbackWillBeUsed && llm !== undefined && config.consolidationRouteProvider === undefined) {
+  if (config.consolidation !== 'off' && fallbackWillBeUsed && initialLlm !== undefined && config.consolidationRouteProvider === undefined) {
     warn('no explicit consolidation model route is configured; the direct path requires a session request route to be learned first')
   }
 
-  let childUnavailableProvider: string | undefined
-  const childEligible = (): boolean => {
+  const childEligible = (subagents: SubagentConsolidator | undefined = observeSubagents()): boolean => {
     if (config.consolidation === 'off' || !childToolsReady) return false
     if (subagents === undefined) return false
     if (childUnavailableProvider === config.consolidationSubagentProvider) return false
@@ -498,11 +527,13 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
     if (agent !== undefined) turn.agent = agent
     const projectDir = turn.cwd ?? readAgentCwd(agent) ?? hostCwd
 
-    const useChild = childEligible() && agent !== undefined && subagents !== undefined
+    const llm = currentLlm()
+    const subagents = observeSubagents()
+    const useChild = childEligible(subagents) && agent !== undefined && subagents !== undefined
     void consolidateTurn({
       runtime,
       config,
-      llm: llm ?? undefined,
+      llm,
       // An explicit pin wins; otherwise the session's own learned route is used,
       // so the direct path calls the model the user already chose here. The child
       // path needs no route at all: the child inherits the parent's.

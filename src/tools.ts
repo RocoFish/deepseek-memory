@@ -257,6 +257,13 @@ export interface MemoryDiagnostics {
   readonly home: string | undefined
   /** The project directory in effect when the plugin loaded. */
   readonly projectDir: string | undefined
+  /** Current service reachability, evaluated when `memory_status` runs. */
+  readonly services?: () => {
+    readonly tools: boolean
+    readonly systemPrompt: boolean
+    readonly llm: boolean
+    readonly subagents: boolean
+  }
 }
 
 /**
@@ -508,6 +515,13 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
               : `user: DISABLED (harness home not found; resolved from ${diagnostics.homeSource})`)
           }
           lines.push(`resolved: home=${diagnostics.home ?? '(none)'} via ${diagnostics.homeSource}`)
+          if (diagnostics.services !== undefined) {
+            try {
+              const status = diagnostics.services()
+              const label = (available: boolean): string => available ? 'available' : 'unavailable'
+              lines.push(`services: tools=${label(status.tools)}, systemPrompt=${label(status.systemPrompt)}, llm=${label(status.llm)}, subagents=${label(status.subagents)}`)
+            } catch { /* diagnostics must not fail the status tool */ }
+          }
         }
         return lines.join('\n')
       },

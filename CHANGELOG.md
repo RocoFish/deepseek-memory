@@ -2,6 +2,25 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 2.0.2
+
+Fix Cordis 4.3 service injection gating on DSH 0.4.
+
+- Export `inject = ['tools', 'systemPrompt']` so Cordis keeps the plugin PENDING
+  until both core services are ACTIVE instead of running `apply` with `ctx.get()`
+  returning `undefined` (which left the plugin active with no tools or prompt
+  section).
+- Resolve optional `llm` and `subagents` services at each consolidation call
+  point rather than capturing them once at apply; late providers and provider
+  reloads now recover automatically, and a reloaded subagent service clears the
+  child-path unavailable latch.
+- `memory_status` reports current reachability of `tools`, `systemPrompt`, `llm`,
+  and `subagents`.
+- Added real `@deepseek-ai/cordis` 4.3 integration tests covering activation
+  gating, provider unload/reload without duplicate registrations, and late
+  optional services switching consolidation paths; updated wiring/packaging tests
+  and README/DESIGN notes to match the required-service model.
+
 ## 2.0.1
 
 Correctness and hardening follow-up from the v2.0.0 review.

@@ -82,7 +82,7 @@ test('the built entry exports the namespace-plugin shape and no default', async 
   const keys = Object.keys(built).sort()
   assert.equal(typeof built.apply, 'function', `apply must be a function; exports were ${keys.join(', ')}`)
   assert.equal(typeof built.name, 'string')
-  assert.ok(Array.isArray(built.inject))
+  assert.deepEqual(built.inject, ['tools', 'systemPrompt'], 'the built entry must declare the Cordis service gate')
   assert.equal(built.default, undefined,
     `the loader binds the namespace, so a default export is wrong here; exports were ${keys.join(', ')}`)
 })
