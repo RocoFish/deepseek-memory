@@ -979,3 +979,44 @@ test('verifyExport flags special files such as Unix sockets as unsafe', { skip: 
     box.cleanup()
   }
 })
+
+test('snapshots and exports ignore lock, history, and stray files in tier directories', async () => {
+  const box = sandbox()
+  try {
+    await addEntry(box.runtime, 'user', { text: 'filtered user fact', origin: 'user', now: 1 })
+    await addEntry(box.runtime, 'project', { text: 'filtered project fact', origin: 'user', now: 2 })
+    const userDir = join(box.home, USER_MEMORY_DIR)
+    const projectDir = join(box.cwd, PROJECT_MEMORY_DIR)
+    writeFileSync(join(userDir, '.memory-store.lock'), '{"pid":123,"token":"lock-sentinel"}')
+    writeFileSync(join(userDir, '.memory-store.lock.reclaim'), 'reclaim-sentinel')
+    writeFileSync(join(projectDir, 'stray.txt'), 'stray-sentinel')
+    mkdirSync(join(userDir, 'history'), { recursive: true })
+    writeFileSync(join(userDir, 'history', 'old.json'), 'history-sentinel')
+
+    const meta = createSnapshot(box.runtime, 'manual', 'test', 3000)
+    const raw = readFileSync(meta.file, 'utf8')
+    assert.doesNotMatch(raw, /lock-sentinel|reclaim-sentinel|stray-sentinel|history-sentinel/)
+    assert.match(raw, /filtered user fact/)
+    assert.match(raw, /filtered project fact/)
+    const loaded = loadSnapshot(box.runtime, meta.id)
+    assert.equal(loaded.tiers.user!.entries.length, 1)
+    assert.equal(loaded.tiers.project!.entries.length, 1)
+
+    const output = String(await tool(box.runtime, 'memory_export').execute({ format: 'markdown', include_user: true }, undefined))
+    const exportedDir = /to (.+)$/m.exec(output)![1]!.trim()
+    const names = readdirSync(exportedDir)
+    assert.equal(names.includes('history'), false)
+    assert.equal(names.includes('.memory-store.lock'), false)
+    assert.equal(names.includes('stray.txt'), false)
+    for (const name of names) {
+      const path = join(exportedDir, name)
+      if (name === 'cards') {
+        for (const card of readdirSync(path)) {
+          assert.doesNotMatch(readFileSync(join(path, card), 'utf8'), /sentinel/)
+        }
+      } else if (['INDEX.md', 'memories.jsonl', 'MANIFEST.json'].includes(name)) {
+        assert.doesNotMatch(readFileSync(path, 'utf8'), /sentinel/)
+      }
+    }
+  } finally { box.cleanup() }
+})

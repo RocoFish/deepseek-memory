@@ -102,21 +102,37 @@ function textOf(message: UserMessage): string {
     .join('\n')
 }
 
-/**
- * Strip pasted code and quoted blocks before keyword matching. A document or
- * snippet the user pasted is not the user stating a durable preference, and
- * keyword matches inside it are the easiest way to make the gate fire on
- * command.
- */
-function proseOnly(text: string): string {
+/** Remove fenced and inline code before any keyword matching. */
+function stripCodeBlocks(text: string): string {
   return text
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/~~~[\s\S]*?~~~/g, ' ')
     .replace(/`[^`\n]*`/g, ' ')
+}
+
+/**
+ * Strip pasted code and quoted blocks before general keyword matching. A
+ * document or snippet the user pasted is not the user stating a durable
+ * preference, and keyword matches inside it are the easiest way to make the
+ * gate fire on command.
+ */
+function proseOnly(text: string): string {
+  return stripCodeBlocks(text)
     .split(/\r?\n/)
     .filter(line => !/^\s*>/.test(line))
     .join('\n')
 }
+
+/** Extract quoted (`>`) line content; used only for explicit remember requests. */
+function quotedText(text: string): string {
+  return stripCodeBlocks(text)
+    .split(/\r?\n/)
+    .filter(line => /^\s*>/.test(line))
+    .map(line => line.replace(/^\s*>\s?/, ''))
+    .join('\n')
+}
+
+const EXPLICIT_REMEMBER = PATTERNS.find(pattern => pattern.kind === 'explicit-remember')!
 
 /**
  * Evaluate one closed turn.
@@ -135,12 +151,21 @@ export function evaluateGate(input: GateInput): GateDecision {
   // User text carries full weight; the assistant's own prose is discounted,
   // because a model describing its reasoning is not the user asking it to remember.
   for (const message of input.userMessages) {
-    const text = proseOnly(textOf(message))
-    if (text === '') continue
-    for (const pattern of PATTERNS) {
-      const match = pattern.re.exec(text)
-      if (match === null) continue
-      record(pattern.kind, pattern.weight, match[0])
+    const raw = textOf(message)
+    const text = proseOnly(raw)
+    if (text !== '') {
+      for (const pattern of PATTERNS) {
+        const match = pattern.re.exec(text)
+        if (match === null) continue
+        record(pattern.kind, pattern.weight, match[0])
+      }
+    }
+    // A quoted line is normally pasted context, but an explicit "remember
+    // this" inside a quote is still a direct user instruction worth honoring.
+    const quoted = quotedText(raw)
+    if (quoted !== '') {
+      const match = EXPLICIT_REMEMBER.re.exec(quoted)
+      if (match !== null) record(EXPLICIT_REMEMBER.kind, EXPLICIT_REMEMBER.weight, match[0])
     }
   }
 

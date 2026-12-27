@@ -273,8 +273,10 @@ The guarantees that hold on `main`:
   `requireConfirmation` enabled (default), the first `memory_delete`,
   `memory_restore apply`, or `memory_arbitrate` call fails with each target's
   id, a redacted text excerpt, and a one-time random confirmation code (valid 10
-  minutes, bound to the session and target set). The action runs only once the
-  user's own message contains that code. An id is a predictable text hash and is
+  minutes, bound to the session, operation, and target set). The action runs
+  only once the latest user message contains that code; a code is consumed on
+  every verification attempt (success or failure), so an old code left in chat
+  history cannot authorize a later call. An id is a predictable text hash and is
   not sufficient on its own. Calls without a resolved session or confirmation
   fail closed without touching the store; the consolidator has no interactive
   user turn, so its delete proposals are refused while confirmation is enabled.
@@ -410,10 +412,13 @@ suggests and flags it for arbitration, it does not silently rewrite. Only
 `active` and `disputed` cards count toward `maxEntries`; superseded and archived
 cards are kept for replay without consuming the budget.
 
-The id is derived from the entry text, so adding an active fact twice is a no-op
-and a rewritten entry keeps its identity. Re-adding a fact whose card is archived
-or superseded reactivates that card and reports `Restored` instead of claiming
-nothing changed. A file whose `format` is newer than the running build is refused
+New entry ids are derived from the text plus its household registration
+(`scope`, `subject`, `key`), so the same wording can legitimately exist under two
+subjects or scopes with distinct ids. Adding without registration fields keeps
+the historical loose text dedupe, while supplying scope/subject/key only matches
+a card with the same registration; a rewritten entry keeps its identity.
+Re-adding a fact whose card is archived or superseded reactivates that card and
+reports `Restored` instead of claiming nothing changed. A file whose `format` is newer than the running build is refused
 rather than guessed at. Format 1 files are migrated on load (each entry gains its
 registration from the tier's defaults) and are persisted as format 2 on the next
 commit.
@@ -642,7 +647,7 @@ hook and no SDK on the module graph.
 | Concern | Answer |
 | --- | --- |
 | **Will it pollute my project?** | No. The store is plain JSON in directories you own — hand-editable, `git diff`-able. The project tier lives in `<cwd>/.dsh-memory/`; add it to `.gitignore` if you don't want to share it. |
-| **What does injection cost?** | At most `injectChars` characters of memory text (default **8000**) enter one request — with no embedding or retrieval call on the path. CJK text packs fewer characters per token, so the same character budget costs more tokens. `memory_status` reports cards omitted by the budget. |
+| **What does injection cost?** | At most `injectChars` characters of memory text (default **8000**) enter one request — with no embedding or retrieval call on the path. CJK text packs fewer characters per token, so the same character budget costs more tokens. A single row that exceeds the budget is hard-truncated with `…[truncated]` instead of dropping its tier; `memory_status` reports cards omitted, truncated, or too long to fit even after truncation. |
 | **Is it reversible?** | Yes. `memory_delete` removes any entry; with `keepHistory` (default on) every mutation keeps the previous revision under `history/`, capped per tier at 20 files / 5 MiB; uninstalling the plugin leaves only plain files. |
 | **Can the store grow without bound?** | No. Entry count, entry size, tag count/length, injected characters, per-run changes, and history are all hard-ceilinged — see [Security model](#security-model). An over-eager consolidator is bounded by the same ceilings. |
 

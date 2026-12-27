@@ -112,14 +112,15 @@ test('a budget of zero injects nothing rather than ignoring the limit', () => {
   assert.equal(rendered.omitted, 1)
 })
 
-test('one fact stored in both tiers is injected once', () => {
-  const shared = entry('same', 'The project uses ESM')
+test('the same id in both tiers is rendered under each tier', () => {
+  const project = entry('same', 'The project uses ESM')
+  const user = { ...entry('same', 'The project uses ESM'), scope: 'personal-global' as const }
   const rendered = renderMemory([
-    { tier: 'project', label: 'Project', entries: [shared] },
-    { tier: 'user', label: 'User', entries: [shared] },
+    { tier: 'project', label: 'Project', entries: [project] },
+    { tier: 'user', label: 'User', entries: [user] },
   ], 1000)
-  assert.equal(rendered.injected.length, 1)
-  assert.equal(rendered.text.split('The project uses ESM').length - 1, 1)
+  assert.equal(rendered.injected.length, 2)
+  assert.equal(rendered.text.split('The project uses ESM').length - 1, 2)
 })
 
 test('renderMemory sanitizes forged wrapper tags at the render boundary', () => {
@@ -142,4 +143,27 @@ test('duplicate entry ids in one tier are injected once and stay within budget',
   const rendered = renderMemory([{ tier: 'user', label: 'User', entries: [first, second] }], budget)
   assert.equal(rendered.injected.length, 1)
   assert.ok([...rendered.text].length <= budget)
+})
+
+test('an entry too long for the budget is truncated rather than dropped', () => {
+  const long = entry('long', 'This is a very long fact that must be shortened so it fits. '.repeat(20))
+  const budget = 900
+  const rendered = renderMemory([{ tier: 'user', label: 'User', entries: [long] }], budget)
+  assert.ok(rendered.text.length > 0, 'the tier must not disappear')
+  assert.match(rendered.text, /…\[truncated\]/)
+  assert.match(rendered.text, /\(user-confirmed\/user\/user\)/, 'provenance survives truncation')
+  assert.equal(rendered.injected.length, 1)
+  assert.equal(rendered.truncatedEntries, 1)
+  assert.equal(rendered.truncatedByTier.user, 1)
+  assert.ok([...rendered.text].length <= budget, 'the truncated section still respects the budget')
+})
+
+test('an entry that cannot fit even after truncation is counted as over budget', () => {
+  const long = entry('long', 'x'.repeat(500))
+  const rendered = renderMemory([{ tier: 'user', label: 'User', entries: [long] }], 50)
+  assert.equal(rendered.text, '')
+  assert.equal(rendered.injected.length, 0)
+  assert.equal(rendered.omitted, 1)
+  assert.equal(rendered.overBudgetByTier.user, 1)
+  assert.equal(rendered.truncatedEntries, 0)
 })

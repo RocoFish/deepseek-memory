@@ -60,8 +60,12 @@ export interface ConsolidationOutcome {
     readonly rejected: readonly string[];
 }
 /**
- * Extract the JSON object from a model reply, tolerating a fenced block.
- * @returns the parsed value, or undefined when no object could be read.
+ * Extract the JSON object from a model reply.
+ *
+ * Tries the complete reply first, then each fenced block from last to first,
+ * then balanced `{...}` objects from the end of the prose, respecting string
+ * escapes and nested objects so braces inside values cannot truncate the parse.
+ * @returns the parsed object, or undefined when none could be read.
  */
 export declare function parseProposal(reply: string): unknown;
 /** Validate one raw action into a typed proposal, or explain why it was refused. */

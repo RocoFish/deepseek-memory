@@ -1,6 +1,6 @@
 {
   "name": "deepseek-memory",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "packageManager": "pnpm@12.30.1",
   "description": "Curated long-term memory for DeepSeek Harness: two tiers of small plain-text facts, memory tools, per-request injection, and after-turn consolidation.",
   "license": "MIT",

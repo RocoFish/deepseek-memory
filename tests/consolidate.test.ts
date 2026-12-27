@@ -31,6 +31,13 @@ test('parseProposal reads a bare object, a fenced block, and surrounding prose',
   assert.deepEqual(parseProposal('Sure!\n{"actions":[]}\nHope that helps.'), { actions: [] })
 })
 
+test('parseProposal handles fenced blocks, prose braces, and nested objects', () => {
+  const nested = '{"actions":[{"op":"add","tier":"project","text":"value with {braces} and \\"quotes\\""}]}'
+  assert.deepEqual(parseProposal(`Here is the first guess:\n\`\`\`json\n{"actions":[{"op":"delete","tier":"user","id":"wrong"}]}\n\`\`\`\nFinal answer:\n\`\`\`json\n${nested}\n\`\`\``), JSON.parse(nested))
+  assert.deepEqual(parseProposal(`Some prose {not json} then ${nested} and trailing {also not}`), JSON.parse(nested))
+  assert.deepEqual(parseProposal(`prefix ${nested} suffix`), JSON.parse(nested))
+})
+
 test('parseProposal returns undefined for junk instead of throwing', () => {
   for (const reply of ['', 'no json here', '{ broken', '[]', '{"actions":']) {
     assert.equal(parseProposal(reply), undefined, `expected undefined for ${JSON.stringify(reply)}`)

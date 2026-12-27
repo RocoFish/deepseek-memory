@@ -145,7 +145,7 @@ export declare class MemoryRuntime {
      * predictable from the card text and can be coaxed out of a user by an
      * injected instruction; the code cannot.
      */
-    confirmDestructive(agentId: string | undefined, targets: readonly DestructiveTarget[]): void;
+    confirmDestructive(agentId: string | undefined, targets: readonly DestructiveTarget[], op: string): void;
     /**
      * Atomically apply and persist one tier's mutation.
      *
@@ -174,6 +174,8 @@ export declare class MemoryRuntime {
         liveOverflow: number;
         nonInjectableLive: number;
         budgetOmitted: number;
+        truncatedEntries: number;
+        overBudgetEntries: number;
         staleEntries: number;
         instructionLike: number;
         revision: number;

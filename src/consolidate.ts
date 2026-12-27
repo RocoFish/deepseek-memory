@@ -195,21 +195,76 @@ async function requestProposal(
   return text
 }
 
-/**
- * Extract the JSON object from a model reply, tolerating a fenced block.
- * @returns the parsed value, or undefined when no object could be read.
- */
-export function parseProposal(reply: string): unknown {
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/.exec(reply)
-  const candidate = (fenced?.[1] ?? reply).trim()
-  const start = candidate.indexOf('{')
-  const end = candidate.lastIndexOf('}')
-  if (start === -1 || end <= start) return undefined
+/** Parse one JSON object candidate, rejecting primitives and arrays. */
+function parseObjectCandidate(text: string): unknown {
   try {
-    return JSON.parse(candidate.slice(start, end + 1))
+    const value = JSON.parse(text.trim()) as unknown
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined
   } catch {
     return undefined
   }
+}
+
+/** Find balanced top-level `{...}` spans, respecting strings and nested objects. */
+function balancedObjects(text: string): string[] {
+  const objects: string[] = []
+  let start = -1
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index]!
+    if (inString) {
+      if (escaped) escaped = false
+      else if (character === '\\') escaped = true
+      else if (character === '"') inString = false
+      continue
+    }
+    if (character === '"') {
+      inString = true
+      continue
+    }
+    if (character === '{') {
+      if (depth === 0) start = index
+      depth += 1
+      continue
+    }
+    if (character === '}') {
+      if (depth === 0) continue
+      depth -= 1
+      if (depth === 0 && start !== -1) {
+        objects.push(text.slice(start, index + 1))
+        start = -1
+      }
+    }
+  }
+  return objects
+}
+
+/**
+ * Extract the JSON object from a model reply.
+ *
+ * Tries the complete reply first, then each fenced block from last to first,
+ * then balanced `{...}` objects from the end of the prose, respecting string
+ * escapes and nested objects so braces inside values cannot truncate the parse.
+ * @returns the parsed object, or undefined when none could be read.
+ */
+export function parseProposal(reply: string): unknown {
+  const direct = parseObjectCandidate(reply)
+  if (direct !== undefined) return direct
+  const fenced = [...reply.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)]
+    .map(match => match[1] ?? '')
+    .reverse()
+  for (const block of fenced) {
+    const parsed = parseObjectCandidate(block)
+    if (parsed !== undefined) return parsed
+  }
+  const objects = balancedObjects(reply)
+  for (let index = objects.length - 1; index >= 0; index -= 1) {
+    const parsed = parseObjectCandidate(objects[index]!)
+    if (parsed !== undefined) return parsed
+  }
+  return undefined
 }
 
 /** Validate one raw action into a typed proposal, or explain why it was refused. */

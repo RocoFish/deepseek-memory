@@ -39,6 +39,12 @@ export interface RenderedMemory {
     readonly stale: number;
     /** Injected non-user-confirmed entries whose text reads like an instruction. */
     readonly instructionLike: number;
+    /** Injected entries whose text was hard-truncated to fit the budget. */
+    readonly truncatedEntries: number;
+    /** Per-tier count of injected entries whose text was truncated. */
+    readonly truncatedByTier: Readonly<Record<MemoryTier, number>>;
+    /** Per-tier count of entries that could not fit even as a minimal truncated line. */
+    readonly overBudgetByTier: Readonly<Record<MemoryTier, number>>;
 }
 /** Optional read-side risk assessment for one render. */
 export interface RenderMemoryOptions {
