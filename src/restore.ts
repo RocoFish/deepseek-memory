@@ -228,9 +228,11 @@ export async function applyRestore(
         }
         const entry = snapshotEntries.get(selection.id)!
         // Restore is recovery, not an implicit trust upgrade: never recreate a
-        // forged user-confirmed card from a snapshot file.
+        // forged user-confirmed card from a snapshot file, and drop any
+        // verification timestamp so restored content is judged on its age.
+        const { lastVerifiedAt: _discarded, ...restoredEntry } = entry
         store.upsertRestored({
-          ...entry,
+          ...restoredEntry,
           confidence: entry.confidence === 'user-confirmed' ? 'high' : entry.confidence,
           source: 'import',
           origin: 'import',

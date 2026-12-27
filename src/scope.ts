@@ -26,6 +26,7 @@
  */
 import type { MemoryEntry, MemoryScope, MemoryTier } from './store.ts'
 import { TIER_SCOPES } from './store.ts'
+import { isInstructionRisk, isStaleEntry } from './risk.ts'
 
 /** Read-side precedence rank; lower wins. `session` outranks everything but is never persisted. */
 export const SCOPE_PRECEDENCE: Readonly<Record<MemoryScope, number>> = {
@@ -53,6 +54,12 @@ export function groupKey(subject: string, key: string): string {
 export interface ResolutionContext {
   /** Subjects in play, e.g. ['deepseek-memory', 'math-modeling']. Matched case-insensitively. */
   readonly subjects?: readonly string[]
+  /** Clock used for staleness checks, epoch ms. Omit to skip staleness demotion. */
+  readonly now?: number
+  /** TTL in days; `0` disables it. Only consulted together with `now`. */
+  readonly staleAfterDays?: number
+  /** Demote non-user-confirmed cards whose text reads like an instruction. */
+  readonly assessInstructionRisk?: boolean
 }
 
 /** One (subject, key) group after resolution. */
@@ -102,12 +109,16 @@ function isReadable(entry: MemoryEntry, inPlay: ReadonlySet<string>): boolean {
  * reason a card is in force is why it beat the strongest alternative, and
  * that must be right no matter what order the candidates arrived in.
  */
-function pickWinner(candidates: readonly MemoryEntry[]): {
+function pickWinner(
+  candidates: readonly MemoryEntry[],
+  penalty: (entry: MemoryEntry) => number = () => 0,
+): {
   winner: MemoryEntry
   winnerIndex: number
   decidedBy: 'scope' | 'confidence' | 'recency'
 } {
   type Choice = { entry: MemoryEntry; index: number }
+  const rank = (entry: MemoryEntry): number => CONFIDENCE_PRECEDENCE[entry.confidence] + penalty(entry)
   const select = (pool: readonly Choice[]): Choice => {
     let best = pool[0]!
     for (const candidate of pool.slice(1)) {
@@ -118,7 +129,7 @@ function pickWinner(candidates: readonly MemoryEntry[]): {
         continue
       }
       if (scopeDelta > 0) continue
-      const confidenceDelta = CONFIDENCE_PRECEDENCE[candidate.entry.confidence] - CONFIDENCE_PRECEDENCE[winner.confidence]
+      const confidenceDelta = rank(candidate.entry) - rank(winner)
       if (confidenceDelta < 0) {
         best = candidate
         continue
@@ -140,7 +151,7 @@ function pickWinner(candidates: readonly MemoryEntry[]): {
   const runnerUp = select(choices.filter(choice => choice.index !== winnerChoice.index)).entry
   let decidedBy: 'scope' | 'confidence' | 'recency' = 'recency'
   if (SCOPE_PRECEDENCE[winner.scope] !== SCOPE_PRECEDENCE[runnerUp.scope]) decidedBy = 'scope'
-  else if (CONFIDENCE_PRECEDENCE[winner.confidence] !== CONFIDENCE_PRECEDENCE[runnerUp.confidence]) decidedBy = 'confidence'
+  else if (rank(winner) !== rank(runnerUp)) decidedBy = 'confidence'
   return { winner, winnerIndex: winnerChoice.index, decidedBy }
 }
 
@@ -188,9 +199,17 @@ export function resolveEffective(entries: readonly MemoryEntry[], context: Resol
     else bucket.push(entry)
   }
 
+  const penalty = (entry: MemoryEntry): number => {
+    let demotions = 0
+    if (context.now !== undefined && context.staleAfterDays !== undefined
+      && isStaleEntry(entry, context.now, context.staleAfterDays)) demotions += 1
+    if (context.assessInstructionRisk === true && isInstructionRisk(entry)) demotions += 1
+    return demotions
+  }
+
   const groups: ResolvedGroup[] = []
   for (const bucket of byGroup.values()) {
-    const { winner, winnerIndex, decidedBy } = pickWinner(bucket)
+    const { winner, winnerIndex, decidedBy } = pickWinner(bucket, penalty)
     groups.push({
       subject: winner.subject,
       key: winner.key,

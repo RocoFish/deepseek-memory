@@ -94,14 +94,23 @@ injection and refused by snapshot restore. Restored cards are capped at `high`
 confidence and marked `import`, so a snapshot cannot forge user confirmation.
 Cross-machine content enters through `memory_import` and remains in the
 non-injectable `imported` staging scope until explicitly confirmed. Destructive
-operations require the target card id in the current user message when
+operations require the user to reply with a one-time random confirmation code
+(the first call shows each target id and a redacted text excerpt; the code is
+bound to the session and target set and expires in 10 minutes) when
 `requireConfirmation` is enabled. Credential-shaped text is refused on add,
 update, and restore; credentials already present in a legacy or hand-edited file
 are masked in prompts and tool output without modifying the file. Export keeps
 independent redaction as a second defence. Wrapper tags are stripped from entry text at write time and from
 transcripts before wrapping, so neither can forge a closing tag. Export writes
 are confined to the export root, refuse symlinks and existing files, and
-exclude personal memory by default.
+exclude personal memory by default. Injected lines also show the write date for
+`consolidator`/`import` entries; entries older than `staleAfterDays` are marked
+`STALE` and lose one confidence notch in conflict resolution; non-user-confirmed
+entries that read like directives are marked `INSTRUCTION-LIKE` and demoted the
+same way. These are caution labels and ordering changes only — no entry is
+deleted or rewritten. Confirmation requires the user to reply with a one-time
+random code bound to the session and target set, alongside a redacted text
+excerpt; the predictable card id alone is no longer sufficient.
 
 **Why:** memory text flows into the system prompt of every future session. A
 corrupted or hostile entry is not a data bug — it is a prompt-injection vector.

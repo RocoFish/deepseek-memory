@@ -390,9 +390,10 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
       async execute(args, exec) {
         const agentId = toolAgentId(exec)
         const projectDir = toolProjectDir(exec)
-        runtime.confirmDestructive(agentId, [args.id])
-        runtime.gateMutation(agentId)
         const tier = resolveTier(runtime, args.tier ?? 'auto', projectDir)
+        const target = runtime.list(tier, undefined, projectDir).find(entry => entry.id === args.id)
+        runtime.confirmDestructive(agentId, [{ id: args.id, text: target?.text ?? '' }])
+        runtime.gateMutation(agentId)
         const removed = await runtime.commitMutation(tier, projectDir, store => store.remove(args.id, Date.now()))
         return `Forgot ${removed.result.id} from ${tier} memory.`
       },
@@ -468,7 +469,13 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
             const omitted = row.budgetOmitted > 0
               ? `, ${row.budgetOmitted} card(s) omitted by the injectChars budget`
               : ''
-            return `${row.tier}: ${row.entries} entries (${row.liveEntries} live), revision ${row.revision}, ${row.readable ? 'readable' : 'UNREADABLE'}${overflow}${hidden}${omitted} at ${row.file}`
+            const stale = row.staleEntries > 0
+              ? `, ${row.staleEntries} card(s) older than staleAfterDays (marked STALE and ranked lower)`
+              : ''
+            const risky = row.instructionLike > 0
+              ? `, ${row.instructionLike} card(s) contain instruction-like text (marked INSTRUCTION-LIKE)`
+              : ''
+            return `${row.tier}: ${row.entries} entries (${row.liveEntries} live), revision ${row.revision}, ${row.readable ? 'readable' : 'UNREADABLE'}${overflow}${hidden}${omitted}${stale}${risky} at ${row.file}`
           })
         // Surface scope violations without acting on them: a personal card in
         // the project store or a project card in the user store is flagged for
@@ -514,7 +521,10 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         const tiered = collectTiered(runtime, projectDir)
         const subjects = boundedStrings(args.subjects, MAX_SUBJECTS, 120, 'subjects')
         const view = buildArbitrationView(tiered, {
-          subjects: args.subjects === undefined ? undefined : subjects,
+          ...(args.subjects === undefined ? {} : { subjects }),
+          now: runtime.currentTime(),
+          staleAfterDays: runtime.staleAfterDays(),
+          assessInstructionRisk: true,
         })
         return renderArbitrationView(view)
       },
@@ -546,7 +556,6 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         if (ids.length === 0) {
           throw new MemoryError('memory_arbitrate needs at least one card id.', 'MEMORY_ENTRY_NOT_FOUND')
         }
-        runtime.confirmDestructive(toolAgentId(exec), ids)
         // Arbitration decides from what is on disk, not from a cache a hand edit
         // may have invalidated: the runtime store cache is refreshed before any
         // card is resolved, so the ruling — and the conflict-detection in
@@ -554,6 +563,11 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         // between sessions is only discovered as a mid-write conflict, and the
         // ruling has to be retried.)
         runtime.refresh(projectDir)
+        const textById = new Map<string, string>()
+        for (const { entry } of collectTiered(runtime, projectDir)) {
+          if (!textById.has(entry.id)) textById.set(entry.id, entry.text)
+        }
+        runtime.confirmDestructive(toolAgentId(exec), ids.map(id => ({ id, text: textById.get(id) ?? '' })))
         // The pre-operation snapshot is taken lazily, only after the branch's
         // own argument validation has passed: an invalid call must not consume
         // one of the limited pre-op snapshot slots.
@@ -830,7 +844,16 @@ export function createMemoryTools(runtime: MemoryRuntime, diagnostics?: MemoryDi
         }
         const tokens = boundedStrings(args.apply, MAX_RESTORE_SELECTIONS, 300, 'apply')
         const selections = tokens.map(parseRestoreToken)
-        runtime.confirmDestructive(toolAgentId(exec), [...new Set(selections.map(selection => selection.id))])
+        const restoreTargets = [...new Set(selections.map(selection => selection.id))].map((id) => {
+          const selection = selections.find(candidate => candidate.id === id)!
+          const snapshotEntry = snapshot.tiers[selection.tier]?.entries.find(entry => entry.id === id)
+          const enabled = runtime.enabledTiers(projectDir).includes(selection.tier)
+          const liveEntry = enabled
+            ? runtime.store(selection.tier, projectDir).entries().find(entry => entry.id === id)
+            : undefined
+          return { id, text: liveEntry?.text ?? snapshotEntry?.text ?? '' }
+        })
+        runtime.confirmDestructive(toolAgentId(exec), restoreTargets)
         const result = await applyRestore(runtime, snapshot, selections, Date.now(), projectDir)
         const parts = result.touched.map(touched =>
           `${touched.tier}: ${touched.added} added, ${touched.removed} removed, ${touched.modified} modified`)

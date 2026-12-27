@@ -71,6 +71,12 @@ export interface MemoryEntry {
     readonly createdAt: number;
     /** Last modification time, epoch milliseconds. */
     readonly updatedAt: number;
+    /**
+     * Last time the card's content was written or explicitly confirmed, epoch
+     * milliseconds. Metadata-only edits keep it, so renaming tags cannot make an
+     * old unverified fact look fresh again. Falls back to `updatedAt` when absent.
+     */
+    readonly lastVerifiedAt?: number;
     /** How the entry last changed, for audit and for the UI. */
     readonly origin: 'user' | 'assistant' | 'consolidator' | 'import';
     /** The session that produced the entry, when known. */

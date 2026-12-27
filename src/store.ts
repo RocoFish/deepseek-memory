@@ -115,6 +115,12 @@ export interface MemoryEntry {
   readonly createdAt: number
   /** Last modification time, epoch milliseconds. */
   readonly updatedAt: number
+  /**
+   * Last time the card's content was written or explicitly confirmed, epoch
+   * milliseconds. Metadata-only edits keep it, so renaming tags cannot make an
+   * old unverified fact look fresh again. Falls back to `updatedAt` when absent.
+   */
+  readonly lastVerifiedAt?: number
   /** How the entry last changed, for audit and for the UI. */
   readonly origin: 'user' | 'assistant' | 'consolidator' | 'import'
   /** The session that produced the entry, when known. */
@@ -566,6 +572,11 @@ export class MemoryStore {
         continue
       }
       const scope = normalizeScope(entry.scope, this.tier === 'project' ? 'project' : 'personal-global')
+      const lastVerifiedAt = typeof entry.lastVerifiedAt === 'number'
+        && Number.isFinite(entry.lastVerifiedAt)
+        && entry.lastVerifiedAt >= 0
+        ? entry.lastVerifiedAt
+        : undefined
       loaded.push({
         id,
         scope,
@@ -579,6 +590,7 @@ export class MemoryStore {
         tags,
         createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : 0,
         updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : 0,
+        ...(lastVerifiedAt === undefined ? {} : { lastVerifiedAt }),
         origin,
         ...(entry.sourceSession === undefined ? {} : { sourceSession: entry.sourceSession }),
       })
@@ -690,6 +702,7 @@ export class MemoryStore {
           key: nextKey,
           tags: input.tags === undefined ? duplicate.tags : validateTags(input.tags, 'a duplicate memory entry'),
           updatedAt: input.now,
+          lastVerifiedAt: duplicate.lastVerifiedAt ?? duplicate.updatedAt,
           origin: input.origin,
         }
         this.#entries[this.#entries.indexOf(duplicate)] = updated
@@ -717,6 +730,7 @@ export class MemoryStore {
         origin: input.origin,
         tags: input.tags === undefined ? duplicate.tags : validateTags(input.tags, 'a restored memory entry'),
         updatedAt: input.now,
+        lastVerifiedAt: input.now,
         ...(input.sourceSession === undefined ? {} : { sourceSession: input.sourceSession }),
       }
       this.#entries[this.#entries.indexOf(duplicate)] = revived
@@ -766,6 +780,7 @@ export class MemoryStore {
       tags: validateTags(input.tags ?? [], 'a new memory entry'),
       createdAt: input.now,
       updatedAt: input.now,
+      lastVerifiedAt: input.now,
       origin: input.origin,
       ...(input.sourceSession === undefined ? {} : { sourceSession: input.sourceSession }),
     }
@@ -829,6 +844,7 @@ export class MemoryStore {
       confidence: input.confidence ?? provenance.confidence,
       source: input.source ?? provenance.source,
       updatedAt: input.now,
+      lastVerifiedAt: textChanged ? input.now : current.lastVerifiedAt ?? current.updatedAt,
       origin: input.origin,
     }
     this.#entries[index] = updated
@@ -900,14 +916,18 @@ export class MemoryStore {
         'MEMORY_STORE_FULL',
       )
     }
+    const nextConfidence = input.confidence ?? current.confidence
     const adjudicated: MemoryEntry = {
       ...current,
       scope,
       status: nextStatus,
-      confidence: input.confidence ?? current.confidence,
+      confidence: nextConfidence,
       source: input.source ?? current.source,
       supersedes: input.supersedes ?? current.supersedes,
       updatedAt: input.now,
+      lastVerifiedAt: input.origin === 'user' || nextConfidence === 'user-confirmed'
+        ? input.now
+        : current.lastVerifiedAt ?? current.updatedAt,
       origin: input.origin,
     }
     this.#entries[index] = adjudicated

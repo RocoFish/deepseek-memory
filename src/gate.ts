@@ -103,6 +103,22 @@ function textOf(message: UserMessage): string {
 }
 
 /**
+ * Strip pasted code and quoted blocks before keyword matching. A document or
+ * snippet the user pasted is not the user stating a durable preference, and
+ * keyword matches inside it are the easiest way to make the gate fire on
+ * command.
+ */
+function proseOnly(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/~~~[\s\S]*?~~~/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+    .split(/\r?\n/)
+    .filter(line => !/^\s*>/.test(line))
+    .join('\n')
+}
+
+/**
  * Evaluate one closed turn.
  *
  * @param input - the turn's user messages and optional assistant text.
@@ -119,7 +135,7 @@ export function evaluateGate(input: GateInput): GateDecision {
   // User text carries full weight; the assistant's own prose is discounted,
   // because a model describing its reasoning is not the user asking it to remember.
   for (const message of input.userMessages) {
-    const text = textOf(message)
+    const text = proseOnly(textOf(message))
     if (text === '') continue
     for (const pattern of PATTERNS) {
       const match = pattern.re.exec(text)

@@ -29,6 +29,12 @@ export interface MemoryConfig {
   readonly maxEntryChars: number
   /** Maximum characters of memory text injected into one request. */
   readonly injectChars: number
+  /**
+   * Entries older than this many days (measured from `lastVerifiedAt`, falling
+   * back to `updatedAt`) are marked stale and ranked one notch lower at
+   * injection and conflict resolution. `0` disables the check.
+   */
+  readonly staleAfterDays: number
   /** Register the memory tools for the model. */
   readonly tools: boolean
   /** After-turn consolidation policy. */
@@ -69,6 +75,7 @@ export const DEFAULT_CONFIG: MemoryConfig = {
   maxEntries: 50,
   maxEntryChars: 500,
   injectChars: 8000,
+  staleAfterDays: 90,
   tools: true,
   consolidation: 'gated',
   minTurnsBetweenRuns: 1,
@@ -94,6 +101,8 @@ const LIMITS = {
   maxEntryChars: 2_000,
   /** Characters of memory text injected into one request. */
   injectChars: 50_000,
+  /** Days after which an unverified entry is treated as stale. */
+  staleAfterDays: 3650,
   /** Closed turns between consolidator runs. */
   minTurnsBetweenRuns: 100,
   /** Wall-clock cap for one consolidation, in milliseconds. */
@@ -122,6 +131,12 @@ function positive(value: unknown, fallback: number, minimum: number, maximum: nu
   return Math.min(Math.floor(value), maximum)
 }
 
+/** Like {@link positive}, but `0` is an explicit, valid value (used to disable TTL). */
+function nonNegative(value: unknown, fallback: number, maximum: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return fallback
+  return Math.min(Math.floor(value), maximum)
+}
+
 /** A non-empty string option, or undefined when absent or blank. */
 function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
@@ -144,6 +159,7 @@ export function resolveConfig(raw: unknown): MemoryConfig {
     maxEntries: positive(input.maxEntries, DEFAULT_CONFIG.maxEntries, 1, LIMITS.maxEntries),
     maxEntryChars: positive(input.maxEntryChars, DEFAULT_CONFIG.maxEntryChars, 16, LIMITS.maxEntryChars),
     injectChars: positive(input.injectChars, DEFAULT_CONFIG.injectChars, 0, LIMITS.injectChars),
+    staleAfterDays: nonNegative(input.staleAfterDays, DEFAULT_CONFIG.staleAfterDays, LIMITS.staleAfterDays),
     tools: booleanOption(input.tools, DEFAULT_CONFIG.tools),
     consolidation: input.consolidation === 'off' || input.consolidation === 'always'
       ? input.consolidation

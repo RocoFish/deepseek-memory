@@ -27,6 +27,12 @@ export interface MemoryConfig {
     readonly maxEntryChars: number;
     /** Maximum characters of memory text injected into one request. */
     readonly injectChars: number;
+    /**
+     * Entries older than this many days (measured from `lastVerifiedAt`, falling
+     * back to `updatedAt`) are marked stale and ranked one notch lower at
+     * injection and conflict resolution. `0` disables the check.
+     */
+    readonly staleAfterDays: number;
     /** Register the memory tools for the model. */
     readonly tools: boolean;
     /** After-turn consolidation policy. */

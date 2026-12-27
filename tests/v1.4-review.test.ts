@@ -169,7 +169,7 @@ test('unsafe ids are rejected at snapshot load', async () => {
   } finally { box.cleanup() }
 })
 
-test('destructive operations require the target id in the current user message', async () => {
+test('destructive operations require the confirmation code from the current user message', async () => {
   const box = sandbox({ requireConfirmation: true })
   try {
     const seeded = await box.runtime.commitMutation('user', undefined, store => store.add({
@@ -180,13 +180,22 @@ test('destructive operations require the target id in the current user message',
     const id = seeded.result.entry.id
     const remove = tool(box.runtime, 'memory_delete')
     const exec = { agent: { id: 'session-1' } }
-    await assert.rejects(
-      () => remove.execute({ id, tier: 'user' }, exec),
-      errorCode('MEMORY_CONFIRMATION_REQUIRED'),
-    )
+    const first = await remove.execute({ id, tier: 'user' }, exec).catch((error: unknown) => error)
+    assert.ok(first instanceof Error && 'code' in first && (first as { code: string }).code === 'MEMORY_CONFIRMATION_REQUIRED')
+    const code = /confirmation code: ([A-F0-9-]+)/.exec(first.message)?.[1]
+    assert.ok(code, 'the error must publish a confirmation code')
+    assert.match(first.message, new RegExp(id))
+    assert.match(first.message, /a fact the user may later delete/)
     assert.equal(box.runtime.store('user').size, 1)
 
     box.runtime.noteSessionUserTexts('session-1', [`please delete ${id}`])
+    await assert.rejects(
+      () => remove.execute({ id, tier: 'user' }, exec),
+      errorCode('MEMORY_CONFIRMATION_REQUIRED'),
+      'an id alone is not confirmation',
+    )
+
+    box.runtime.noteSessionUserTexts('session-1', [`confirm ${code}`])
     await remove.execute({ id, tier: 'user' }, exec)
     assert.equal(box.runtime.store('user').size, 0)
   } finally { box.cleanup() }
@@ -203,11 +212,11 @@ test('memory_arbitrate requires confirmation for its target ids', async () => {
     const id = seeded.result.entry.id
     const arbitrate = tool(box.runtime, 'memory_arbitrate')
     const exec = { agent: { id: 'session-1' } }
-    await assert.rejects(
-      () => arbitrate.execute({ action: 'adopt', ids: [id] }, exec),
-      errorCode('MEMORY_CONFIRMATION_REQUIRED'),
-    )
-    box.runtime.noteSessionUserTexts('session-1', [`please adopt card ${id}`])
+    const first = await arbitrate.execute({ action: 'adopt', ids: [id] }, exec).catch((error: unknown) => error)
+    assert.ok(first instanceof Error && 'code' in first && (first as { code: string }).code === 'MEMORY_CONFIRMATION_REQUIRED')
+    const code = /confirmation code: ([A-F0-9-]+)/.exec(first.message)?.[1]
+    assert.ok(code)
+    box.runtime.noteSessionUserTexts('session-1', [`please adopt card ${id} with code ${code}`])
     const output = String(await arbitrate.execute({ action: 'adopt', ids: [id] }, exec))
     assert.match(output, /Adopted/)
   } finally { box.cleanup() }

@@ -19,6 +19,7 @@ export function configFixture(overrides: Partial<MemoryConfig> = {}): MemoryConf
     maxEntries: 5,
     maxEntryChars: 200,
     injectChars: 1000,
+    staleAfterDays: 90,
     tools: true,
     consolidation: 'gated',
     minTurnsBetweenRuns: 1,

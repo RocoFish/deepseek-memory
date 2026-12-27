@@ -81,8 +81,9 @@ export async function importExportDirectory(
         'MEMORY_SECRET_DETECTED',
       )
     }
+    const { lastVerifiedAt: _discarded, ...importedEntry } = entry
     return {
-      ...entry,
+      ...importedEntry,
       scope: 'imported',
       status: 'active',
       confidence: entry.confidence === 'user-confirmed' ? 'high' : entry.confidence,
