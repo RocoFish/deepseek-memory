@@ -49,12 +49,12 @@ export interface CommitResult<T = undefined> {
 /**
  * Owns both tiers' files and every mutation to them.
  *
- * Reads are cached per tier for the life of the plugin: the files are small, and
- * re-reading them on every prompt assembly would put filesystem work on the
- * request path. Paths are never trusted from the cache: every read and write
- * resolves and validates the directory and file again. The cache is refreshed
- * at the start of each consolidation and whenever a tool mutates, so external
- * edits become visible at those points.
+ * Reads are cached per tier, and every lookup checks the file bytes against the
+ * cached fingerprint before trusting the cache. A hand edit or deletion on disk
+ * therefore becomes visible on the next prompt assembly, list, or consolidation
+ * instead of waiting for a write conflict or a process restart. Paths are never
+ * trusted from the cache: every read and write resolves and validates the
+ * directory and file again.
  */
 export declare class MemoryRuntime {
     #private;

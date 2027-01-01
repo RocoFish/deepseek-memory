@@ -162,7 +162,7 @@ test('a tier can be disabled by configuration', async () => {
   } finally { box.cleanup() }
 })
 
-test('refresh re-reads an externally edited file', async () => {
+test('store reads observe an externally edited file without an explicit refresh', async () => {
   const box = sandbox()
   try {
     await box.runtime.commitMutation('project', undefined, store => store.add({ text: 'a fact from the plugin', origin: 'user', now: 1 }))
@@ -173,9 +173,9 @@ test('refresh re-reads an externally edited file', async () => {
     edited.entries.push({ id: 'manual', text: 'a fact added by hand', tags: [], createdAt: 5, updatedAt: 5, origin: 'user' })
     writeFileSync(file, JSON.stringify(edited))
 
-    assert.equal(box.runtime.store('project').size, 1, 'the cached read must not see it yet')
+    assert.equal(box.runtime.store('project').size, 2, 'the next read must observe the hand edit via the disk fingerprint')
     box.runtime.refresh()
-    assert.equal(box.runtime.store('project').size, 2, 'refresh must observe the edit')
+    assert.equal(box.runtime.store('project').size, 2, 'refresh remains valid after the automatic reload')
   } finally { box.cleanup() }
 })
 
@@ -264,11 +264,11 @@ test('memory_status re-reads from disk, so it can explain a store that changed u
     edited.entries.push({ id: 'manual', text: 'a fact added by hand', tags: [], createdAt: 5, updatedAt: 5, origin: 'user' })
     writeFileSync(file, JSON.stringify(edited))
 
-    assert.equal(box.runtime.store('project').size, 1, 'the cache must still be stale at this point')
+    assert.equal(box.runtime.store('project').size, 2, 'a hand edit invalidates the cached read on the next access')
     assert.match(
       String(await tool.execute({}, {})),
       /project: 2 entries/,
-      'memory_status must observe the hand edit rather than report its cached view',
+      'memory_status must observe the hand edit rather than report a cached view',
     )
 
     // And a file it cannot parse is reported, not thrown.

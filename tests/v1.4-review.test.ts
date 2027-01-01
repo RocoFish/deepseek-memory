@@ -192,8 +192,8 @@ test('destructive operations require the confirmation code from the current user
     const second = await remove.execute({ id, tier: 'user' }, exec).catch((error: unknown) => error)
     assert.ok(second instanceof Error && 'code' in second && (second as { code: string }).code === 'MEMORY_CONFIRMATION_REQUIRED')
     const freshCode = /confirmation code: ([A-F0-9-]+)/.exec(second.message)?.[1]
-    assert.ok(freshCode, 'a failed verification issues a fresh code')
-    assert.notEqual(freshCode, code, 'the old code is invalidated by the failed attempt')
+    assert.ok(freshCode, 'a retry re-issues the still-valid code')
+    assert.equal(freshCode, code, 'a user message without the code keeps the pending code in force')
 
     box.runtime.noteSessionUserTexts('session-1', [`confirm ${freshCode}`])
     await remove.execute({ id, tier: 'user' }, exec)

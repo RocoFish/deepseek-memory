@@ -21,7 +21,34 @@
  * @module deepseek-memory/store
  */
 import { createHash } from 'node:crypto'
-import { containsSecret, firstSecretKind } from './secrets.ts'
+import { containsSecret, firstSecretField, firstSecretKind } from './secrets.ts'
+
+/** Largest timestamp JavaScript's Date can represent without throwing. */
+export const MAX_TIMESTAMP_MS = 8_640_000_000_000_000
+
+/** Whether a value is a timestamp the Date API can safely format. */
+export function isValidTimestamp(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= MAX_TIMESTAMP_MS
+}
+
+/** A safe timestamp: valid numbers pass through, anything else falls back. */
+export function normalizeTimestamp(value: unknown, fallback = 0): number {
+  return isValidTimestamp(value) ? value : fallback
+}
+
+/** Throw when any string field of a card carries credential-shaped text. */
+function assertNoSecretFields(
+  fields: import('./secrets.ts').SecretScanFields,
+  context: string,
+): void {
+  const hit = firstSecretField(fields)
+  if (hit !== undefined) {
+    throw new MemoryError(
+      `${context} cannot store credential-shaped text (${hit.label}) in ${hit.field}. Store where the credential lives, not the credential itself.`,
+      'MEMORY_SECRET_DETECTED',
+    )
+  }
+}
 
 /** Hard ceiling on entry count per tier. Small on purpose; see the module doc. */
 export const DEFAULT_MAX_ENTRIES = 50
@@ -251,9 +278,10 @@ function validateId(value: string, source: string): string {
   if (trimmed === ''
     || codePointLength(trimmed) > MAX_ID_CHARS
     || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(trimmed)
-    || trimmed.includes('..')) {
+    || trimmed.includes('..')
+    || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(trimmed)) {
     throw new MemoryError(
-      `memory store at ${source} has an invalid entry id "${value}"; ids must start with an alphanumeric character and contain only ASCII letters, digits, dot, underscore, or hyphen`,
+      `memory store at ${source} has an invalid entry id "${value}"; ids must start with an alphanumeric character, contain only ASCII letters, digits, dot, underscore, or hyphen, and not be a reserved device name`,
       'MEMORY_STORE_MALFORMED',
     )
   }
@@ -323,12 +351,6 @@ export function migrateV1Entry(entry: {
  * @throws {MemoryError} when there are too many tags or one tag is too long.
  */
 function validateTags(tags: readonly string[], source: string): string[] {
-  if (tags.length > MAX_TAGS_PER_ENTRY) {
-    throw new MemoryError(
-      `${source} carries ${tags.length} tags on one entry, above the maximum of ${MAX_TAGS_PER_ENTRY}. Remove some tags and try again.`,
-      'MEMORY_TAGS_INVALID',
-    )
-  }
   const cleaned: string[] = []
   for (const tag of tags) {
     const trimmed = tag.trim()
@@ -340,6 +362,12 @@ function validateTags(tags: readonly string[], source: string): string[] {
       )
     }
     cleaned.push(trimmed)
+  }
+  if (cleaned.length > MAX_TAGS_PER_ENTRY) {
+    throw new MemoryError(
+      `${source} carries ${cleaned.length} tags on one entry, above the maximum of ${MAX_TAGS_PER_ENTRY}. Remove some tags and try again.`,
+      'MEMORY_TAGS_INVALID',
+    )
   }
   return cleaned
 }
@@ -522,6 +550,7 @@ export class MemoryStore {
     // silently dropped, because the next write would otherwise erase them from
     // disk without anyone seeing what was lost.
     const loaded: MemoryEntry[] = []
+    const seenIds = new Set<string>()
     for (const [index, candidate] of file.entries.entries()) {
       if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
         throw new MemoryError(
@@ -557,6 +586,13 @@ export class MemoryStore {
         )
       }
       const id = typeof entry.id === 'string' ? validateId(entry.id, source) : entryId(text)
+      if (seenIds.has(id)) {
+        throw new MemoryError(
+          `memory store at ${source} has duplicate entry id ${id} at index ${index}.`,
+          'MEMORY_STORE_MALFORMED',
+        )
+      }
+      seenIds.add(id)
       if (entry.sourceSession !== undefined) {
         if (typeof entry.sourceSession !== 'string'
           || codePointLength(entry.sourceSession) > MAX_SOURCE_SESSION_CHARS) {
@@ -585,19 +621,15 @@ export class MemoryStore {
           id,
           text,
           tags,
-          createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : 0,
-          updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : 0,
+          createdAt: normalizeTimestamp(entry.createdAt, 0),
+          updatedAt: normalizeTimestamp(entry.updatedAt, 0),
           origin,
           ...(entry.sourceSession === undefined ? {} : { sourceSession: entry.sourceSession }),
         }, this.tier))
         continue
       }
       const scope = normalizeScope(entry.scope, this.tier === 'project' ? 'project' : 'personal-global')
-      const lastVerifiedAt = typeof entry.lastVerifiedAt === 'number'
-        && Number.isFinite(entry.lastVerifiedAt)
-        && entry.lastVerifiedAt >= 0
-        ? entry.lastVerifiedAt
-        : undefined
+      const lastVerifiedAt = isValidTimestamp(entry.lastVerifiedAt) ? entry.lastVerifiedAt : undefined
       loaded.push({
         id,
         scope,
@@ -609,8 +641,8 @@ export class MemoryStore {
         source: normalizeSource(entry.source, origin),
         supersedes: validateIdList(entry.supersedes, source),
         tags,
-        createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : 0,
-        updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : 0,
+        createdAt: normalizeTimestamp(entry.createdAt, 0),
+        updatedAt: normalizeTimestamp(entry.updatedAt, 0),
         ...(lastVerifiedAt === undefined ? {} : { lastVerifiedAt }),
         origin,
         ...(entry.sourceSession === undefined ? {} : { sourceSession: entry.sourceSession }),
@@ -626,11 +658,11 @@ export class MemoryStore {
       )
     }
     this.#entries = loaded
-    this.#revision = typeof file.revision === 'number' ? file.revision : 0
+    this.#revision = normalizeTimestamp(file.revision, 0)
     this.#diskRevision = this.#revision
     this.#diskFingerprint = options.fingerprint ?? MISSING_FILE_FINGERPRINT
     this.#loadedLiveCount = liveCount
-    this.#updatedAt = typeof file.updatedAt === 'number' ? file.updatedAt : 0
+    this.#updatedAt = normalizeTimestamp(file.updatedAt, 0)
     this.#source = source
   }
 
@@ -742,16 +774,28 @@ export class MemoryStore {
         )
       }
       const provenance = defaultProvenance(input.origin)
+      const revivedSubject = requestedSubject ?? duplicate.subject
+      const revivedKey = requestedKey ?? duplicate.key
+      const revivedTags = input.tags === undefined ? duplicate.tags : validateTags(input.tags, 'a restored memory entry')
+      assertNoSecretFields({
+        id: duplicate.id,
+        subject: revivedSubject,
+        key: revivedKey,
+        text,
+        tags: revivedTags,
+        supersedes: duplicate.supersedes,
+        sourceSession: input.sourceSession ?? duplicate.sourceSession,
+      }, 'a restored memory entry')
       const revived: MemoryEntry = {
         ...duplicate,
         text,
-        subject: requestedSubject ?? duplicate.subject,
-        key: requestedKey ?? duplicate.key,
+        subject: revivedSubject,
+        key: revivedKey,
         status: 'active',
         confidence: input.confidence ?? provenance.confidence,
         source: input.source ?? provenance.source,
         origin: input.origin,
-        tags: input.tags === undefined ? duplicate.tags : validateTags(input.tags, 'a restored memory entry'),
+        tags: revivedTags,
         updatedAt: input.now,
         lastVerifiedAt: input.now,
         ...(input.sourceSession === undefined ? {} : { sourceSession: input.sourceSession }),
@@ -785,17 +829,29 @@ export class MemoryStore {
     }
 
     const provenance = defaultProvenance(input.origin)
+    const tags = validateTags(input.tags ?? [], 'a new memory entry')
+    const supersedes = input.supersedes ?? []
+    const key = requestedKey ?? id
+    assertNoSecretFields({
+      id,
+      subject,
+      key,
+      text,
+      tags,
+      supersedes,
+      sourceSession: input.sourceSession,
+    }, 'a memory entry')
     const entry: MemoryEntry = {
       id,
       scope,
       subject,
-      key: requestedKey ?? id,
+      key,
       text,
       status: 'active',
       confidence: input.confidence ?? provenance.confidence,
       source: input.source ?? provenance.source,
-      supersedes: input.supersedes ?? [],
-      tags: validateTags(input.tags ?? [], 'a new memory entry'),
+      supersedes,
+      tags,
       createdAt: input.now,
       updatedAt: input.now,
       lastVerifiedAt: input.now,
@@ -834,17 +890,21 @@ export class MemoryStore {
     const text = input.text === undefined ? current.text : this.#validateText(input.text)
     const nextSubject = input.subject === undefined ? current.subject : normalizeLabel(input.subject, current.subject)
     const nextKey = input.key === undefined ? current.key : normalizeLabel(input.key, current.key)
+    const textChanged = text !== current.text
     // A rewrite that lands on a different entry's text would silently merge two
     // facts into a duplicate pair, so it is refused as a targeting mistake.
-    const collision = this.#entries.find((entry, position) =>
-      position !== index && sameText(entry.text, text))
-    if (collision !== undefined) {
-      throw new MemoryError(
-        `that text is already stored as entry ${collision.id}; rewrite it there instead of duplicating it here`,
-        'MEMORY_ENTRY_DUPLICATE',
-      )
+    // Same-text cards legitimately coexist under different registrations, and
+    // metadata-only edits on them must keep working.
+    if (textChanged) {
+      const collision = this.#entries.find((entry, position) =>
+        position !== index && sameText(entry.text, text))
+      if (collision !== undefined) {
+        throw new MemoryError(
+          `that text is already stored as entry ${collision.id}; rewrite it there instead of duplicating it here`,
+          'MEMORY_ENTRY_DUPLICATE',
+        )
+      }
     }
-    const textChanged = text !== current.text
     if (textChanged && input.origin === 'consolidator' && current.confidence === 'user-confirmed') {
       throw new MemoryError(
         `entry ${current.id} is user-confirmed; the consolidator cannot rewrite its text. Leave the card for the user to confirm or arbitrate explicitly.`,
@@ -854,12 +914,22 @@ export class MemoryStore {
     const provenance = textChanged
       ? defaultProvenance(input.origin)
       : { confidence: current.confidence, source: current.source }
+    const updatedTags = input.tags === undefined ? current.tags : validateTags(input.tags, 'the updated memory entry')
+    assertNoSecretFields({
+      id: current.id,
+      subject: nextSubject,
+      key: nextKey,
+      text,
+      tags: updatedTags,
+      supersedes: current.supersedes,
+      sourceSession: current.sourceSession,
+    }, 'the updated memory entry')
     const updated: MemoryEntry = {
       ...current,
       text,
       subject: nextSubject,
       key: nextKey,
-      tags: input.tags === undefined ? current.tags : validateTags(input.tags, 'the updated memory entry'),
+      tags: updatedTags,
       confidence: input.confidence ?? provenance.confidence,
       source: input.source ?? provenance.source,
       updatedAt: input.now,
@@ -936,13 +1006,29 @@ export class MemoryStore {
       )
     }
     const nextConfidence = input.confidence ?? current.confidence
+    const nextSupersedes = input.supersedes ?? current.supersedes
+    if (nextSupersedes.length > MAX_SUPERSEDES) {
+      throw new MemoryError(
+        `a card can record at most ${MAX_SUPERSEDES} superseded ids; this ruling would record ${nextSupersedes.length}.`,
+        'MEMORY_SUPERSEDES_LIMIT',
+      )
+    }
+    assertNoSecretFields({
+      id: current.id,
+      subject: current.subject,
+      key: current.key,
+      text: current.text,
+      tags: current.tags,
+      supersedes: nextSupersedes,
+      sourceSession: current.sourceSession,
+    }, 'the adjudicated memory entry')
     const adjudicated: MemoryEntry = {
       ...current,
       scope,
       status: nextStatus,
       confidence: nextConfidence,
       source: input.source ?? current.source,
-      supersedes: input.supersedes ?? current.supersedes,
+      supersedes: nextSupersedes,
       updatedAt: input.now,
       lastVerifiedAt: input.origin === 'user' || nextConfidence === 'user-confirmed'
         ? input.now
@@ -967,18 +1053,24 @@ export class MemoryStore {
    */
   upsertRestored(entry: MemoryEntry): void {
     validateId(entry.id, `restoring into the ${this.tier} tier`)
-    if (containsSecret(entry.text)) {
-      throw new MemoryError(
-        'restoring this card would write credential-shaped text into memory; refusing to restore it.',
-        'MEMORY_SECRET_DETECTED',
-      )
-    }
+    assertNoSecretFields({
+      id: entry.id,
+      subject: entry.subject,
+      key: entry.key,
+      text: entry.text,
+      tags: entry.tags,
+      supersedes: entry.supersedes,
+      sourceSession: entry.sourceSession,
+    }, 'restoring this card')
     const index = this.#entries.findIndex(existing => existing.id === entry.id)
     const next = index === -1
       ? [...this.#entries, entry]
       : this.#entries.map((existing, position) => (position === index ? entry : existing))
     const liveCount = next.filter(isLiveEntry).length
-    if (liveCount > this.#limits.maxEntries) {
+    // Same recovery ceiling as commitMutation: an over-capacity store may be
+    // edited or restored without growing, even when maxEntries was lowered.
+    const ceiling = this.liveCommitCeiling
+    if (liveCount > ceiling) {
       throw new MemoryError(
         `restoring this card would leave ${liveCount} live entries in the ${this.tier} tier, above the configured maximum of ${this.#limits.maxEntries}. Remove or archive another card first.`,
         'MEMORY_STORE_FULL',

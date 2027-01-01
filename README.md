@@ -144,7 +144,7 @@ Every key can be overridden in a profile's `cordis.patch.yml` by targeting the
 | `consolidation` | `gated` | `off`, `gated`, or `always`. |
 | `minTurnsBetweenRuns` | `1` | Minimum closed turns between consolidator runs in one session. |
 | `keepHistory` | `true` | Keep the previous revision of each store in `history/`. |
-| `requireConfirmation` | `true` | Destructive operations (`memory_delete`, `memory_restore apply`, `memory_arbitrate`) require the user to reply with a one-time confirmation code; the first call shows each target's id and a redacted text excerpt. Consolidator delete proposals are refused when enabled because the child has no interactive user turn. |
+| `requireConfirmation` | `true` | Destructive operations (`memory_delete`, `memory_restore apply`, `memory_arbitrate`) require the user to reply with a one-time confirmation code; only human `source.kind === 'user'` messages count, and the first call shows each target's id and a redacted text excerpt. Consolidator delete proposals are refused when enabled because the child has no interactive user turn. |
 | `consolidationSubagentProvider` | `spawn` | Registered subagent provider the consolidator **child** runs on (the DSH 0.4 in-process spawn provider registers as `spawn` by default). A provider *name*, not a model route. |
 | `consolidationRouteProvider` | — | Provider route for the **fallback** path, used only when no subagent provider is mounted. Omit to reuse the session's own logged route. |
 | `consolidationRouteModel` | — | Model id paired with `consolidationRouteProvider`. |
@@ -237,10 +237,12 @@ The guarantees that hold on `main`:
   and ordering only; they never rewrite disk content or grant authority.
 - **Secrets are refused at write time and redacted on read.** Credential-shaped
   text (GitHub/OpenAI/AWS/Slack tokens, private-key blocks) is rejected on add,
-  update, and restore with `MEMORY_SECRET_DETECTED`. Legacy or hand-edited
-  credentials already on disk remain loadable, but prompts and memory tool
-  output mask them as `[REDACTED:…]`; the raw file is left untouched. Export
-  keeps its independent redaction as a second line of defence.
+  update, restore, and import with `MEMORY_SECRET_DETECTED`, scanning every card
+  string field (`id`, `subject`, `key`, `tags`, `supersedes`, `sourceSession`),
+  not just the body. Legacy or hand-edited credentials already on disk remain
+  loadable, but prompts and memory tool output mask them as `[REDACTED:…]`; the
+  raw file is left untouched. Export redacts every string field and names card
+  files by a hash of the id.
 - **Refuse, don't truncate.** Load-time validation rejects malformed entries and
   out-of-bounds stores (entry count/size, tag count/length, id length,
   `supersedes` count/entry length, `sourceSession` length) instead of silently
@@ -273,13 +275,19 @@ The guarantees that hold on `main`:
   `requireConfirmation` enabled (default), the first `memory_delete`,
   `memory_restore apply`, or `memory_arbitrate` call fails with each target's
   id, a redacted text excerpt, and a one-time random confirmation code (valid 10
-  minutes, bound to the session, operation, and target set). The action runs
-  only once the latest user message contains that code; a code is consumed on
-  every verification attempt (success or failure), so an old code left in chat
-  history cannot authorize a later call. An id is a predictable text hash and is
-  not sufficient on its own. Calls without a resolved session or confirmation
-  fail closed without touching the store; the consolidator has no interactive
-  user turn, so its delete proposals are refused while confirmation is enabled.
+  minutes, bound to the session, operation, and target set; restore also binds
+  the snapshot id and the normalized `tier:id:direction` selection hash). Only
+  human `user/message` events (`source.kind === 'user'`, excluding `notice` and
+  `relay` forms) feed turn capture, the gate, and confirmation: synthetic
+  messages from `agent.inject()`, subagent settlement notices, and inter-agent
+  relays can neither authorize a delete nor wipe a still-valid pending code.
+  The action runs only once the latest human user message contains that code;
+  the code is single-use and is replaced only on success, expiry, or a different
+  operation/target set, so an old code left in chat history cannot authorize a
+  later call. An id is a predictable text hash and is not sufficient on its own.
+  Calls without a resolved session or confirmation fail closed without touching
+  the store; the consolidator has no interactive user turn, so its delete
+  proposals are refused while confirmation is enabled.
 - **Lost updates and manual edits refused.** If another process committed the
   tier after this session loaded it, or the file's exact bytes changed outside
   the plugin (including a hand edit that left `revision` untouched, a deletion,
@@ -459,10 +467,13 @@ suggests — it never silently rewrites a card, and no ruling deletes one.
   automatically. Restore is preview-first: the diff sorts every change into
   `added`, `removed`, `modified`, or `conflicts` — a conflict being a card the
   current side edited *after* the snapshot was taken — and apply writes only the
-  explicitly confirmed selections, backing the current library up as
-  `pre-restore` before anything lands. Restored cards are capped at `high`
-  confidence and marked `source/origin: import`, so a snapshot cannot forge a
-  `user-confirmed` card.
+  explicitly confirmed selections, with each direction checked against its
+  preview bucket (`add` → `added`, `modify` → `modified`, explicit `conflict` →
+  `conflicts`, `remove` → `removed`), backing the current library up as
+  `pre-restore` before anything lands. Snapshots record their source
+  `projectDir`, and restoring a project tier into a different repository is
+  refused. Restored cards are capped at `high` confidence and marked
+  `source/origin: import`, so a snapshot cannot forge a `user-confirmed` card.
 - `memory_import` — import a verified export directory into the user-tier
   `imported` staging scope. Manifest verification is mandatory; staging cards
   never enter prompts or counts until `memory_arbitrate confirm-import` activates

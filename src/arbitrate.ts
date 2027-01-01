@@ -17,7 +17,7 @@
  * @module deepseek-memory/arbitrate
  */
 import type { ResolutionContext } from './scope.ts'
-import { detectScopeViolation, groupKey, resolveEffective } from './scope.ts'
+import { detectScopeViolation, groupKey, resolveTieredEffective } from './scope.ts'
 import type { MemoryEntry, MemoryTier } from './store.ts'
 
 /** One card together with the tier that holds it. */
@@ -104,10 +104,10 @@ export function buildArbitrationView(
   for (const { tier, entry } of tiered) tierByEntry.set(entry, tier)
   const tierOf = (entry: MemoryEntry): MemoryTier => tierByEntry.get(entry) ?? 'user'
 
-  const { groups, excluded } = resolveEffective(
-    tiered.map(({ entry }) => entry),
-    context,
-  )
+  // Same effective resolution as injection: cards sitting in a tier that cannot
+  // hold their scope are excluded from competition (and flagged below), so the
+  // console never crowns a card the prompt will never see.
+  const { groups, excluded } = resolveTieredEffective(tiered, context)
 
   const arbitrationGroups: ArbitrationGroup[] = groups.map((group) => {
     const cards: ArbitrationCard[] = [
@@ -186,6 +186,7 @@ export function buildArbitrationView(
   }
   for (const { tier, entry } of tiered) {
     if (groupedEntries.has(entry)) continue
+    if (detectScopeViolation(entry, tier)) continue
     if (entry.status !== 'active' && entry.status !== 'disputed') continue
     if (entry.scope === 'imported') continue
     if (entry.confidence === 'low') flagged.push({ tier, entry, reason: 'low-confidence' })

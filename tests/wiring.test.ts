@@ -21,6 +21,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SubagentActivationSpec } from '@deepseek-ai/dsh-subagent'
 import * as plugin from '../src/index.ts'
+import { MemoryError } from '../src/store.ts'
 import { CONSOLIDATOR_PERSONA, MEMORY_TOOL_NAMES, PERSONA_PREFIX_SECTION, type SubagentRunLike } from '../src/subagent.ts'
 import { configFixture } from './fixtures.ts'
 
@@ -28,7 +29,7 @@ const userEvent = (text: string, seq: number) => ({
   type: 'user/message',
   seq,
   time: 1000 + seq,
-  data: { content: [{ type: 'text', text }] },
+  data: { content: [{ type: 'text', text }], source: { kind: 'user' } },
 })
 
 const assistantEvent = (text: string, seq: number) => ({
@@ -804,5 +805,81 @@ test('memory_status reports service reachability', async () => {
     }
     const status = String(await definition.execute({}, undefined))
     assert.match(status, /services: tools=available, systemPrompt=available, llm=unavailable, subagents=unavailable/)
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('synthetic user/message events do not feed the gate or create a turn', async () => {
+  const handle = makeCtx()
+  const started = await start(handle)
+  try {
+    handle.emitSession('session-1', routeEvent('deepseek-official', 'deepseek-flash'))
+    handle.emitSession('session-1', {
+      type: 'user/message',
+      seq: 1,
+      time: 1,
+      data: { content: [{ type: 'text', text: '记住 SYNTHETIC_NOTE' }], source: { kind: 'subagent-settled' } },
+    })
+    handle.emitSession('session-1', assistantEvent('好。', 2))
+    handle.emitStatus('session-1')
+    await settle()
+    assert.equal(handle.childCalls.length, 0, 'a synthetic settlement notice must not trigger consolidation')
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('turn/start keeps an in-turn steer message in the same capture', async () => {
+  const handle = makeCtx()
+  const started = await start(handle)
+  try {
+    handle.emitSession('session-1', routeEvent('deepseek-official', 'deepseek-flash'))
+    handle.emitSession('session-1', { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } })
+    handle.emitSession('session-1', userEvent('记住 FIRST_STEER_TEXT', 1))
+    handle.emitSession('session-1', assistantEvent('好。', 2))
+    handle.emitSession('session-1', userEvent('另外 SECOND_STEER_TEXT', 3))
+    handle.emitStatus('session-1')
+    await settle()
+    assert.equal(handle.childCalls.length, 1)
+    const promptText = (handle.childCalls[0]!.prompt as { text: string }[])[0]!.text
+    assert.match(promptText, /FIRST_STEER_TEXT/)
+    assert.match(promptText, /SECOND_STEER_TEXT/)
+  } finally { started.restore(); started.dispose(); handle.cleanup() }
+})
+
+test('synthetic messages cannot authorize or wipe a destructive confirmation', async () => {
+  const handle = makeCtx()
+  const started = await start(handle, configFixture({ requireConfirmation: true }))
+  try {
+    const add = handle.registered.find(tool => tool.name === 'memory_add') as unknown as {
+      execute(args: unknown, exec: unknown): Promise<unknown>
+    }
+    const remove = handle.registered.find(tool => tool.name === 'memory_delete') as unknown as {
+      execute(args: unknown, exec: unknown): Promise<unknown>
+    }
+    const exec = { agent: { id: 'session-1' } }
+    const stored = String(await add.execute({ text: 'a card the user must confirm', tier: 'user' }, exec))
+    const id = /Stored (m[0-9a-f]+)/.exec(stored)![1]!
+    const first = await remove.execute({ id, tier: 'user' }, exec).catch((caught: unknown) => caught)
+    assert.ok(first instanceof Error && 'code' in first && (first as { code: string }).code === 'MEMORY_CONFIRMATION_REQUIRED')
+    const code = /confirmation code: ([A-F0-9-]+)/.exec(first.message)![1]!
+
+    handle.emitSession('session-1', {
+      type: 'user/message',
+      seq: 1,
+      time: 1,
+      data: { content: [{ type: 'text', text: `confirm ${code}` }], source: { kind: 'subagent-settled' } },
+    })
+    const fromSynthetic = await remove.execute({ id, tier: 'user' }, exec).catch((caught: unknown) => caught)
+    assert.ok(fromSynthetic instanceof MemoryError && fromSynthetic.code === 'MEMORY_CONFIRMATION_REQUIRED',
+      'a subagent settlement notice carrying the code must not authorize deletion')
+    const afterSynthetic = /confirmation code: ([A-F0-9-]+)/.exec(fromSynthetic.message)![1]!
+    assert.equal(afterSynthetic, code, 'the synthetic message must not invalidate the pending code')
+
+    handle.emitSession('session-1', userEvent(`confirm ${code}`, 2))
+    handle.emitSession('session-1', {
+      type: 'user/message',
+      seq: 3,
+      time: 3,
+      data: { content: [{ type: 'text', text: 'agent-message noise' }], source: { kind: 'agent-message' } },
+    })
+    await remove.execute({ id, tier: 'user' }, exec)
   } finally { started.restore(); started.dispose(); handle.cleanup() }
 })

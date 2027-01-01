@@ -31,8 +31,8 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SubagentActivationSpec } from '@deepseek-ai/dsh-subagent'
 import type { ObjectJsonSchema } from './define.ts'
 import { assertObjectJsonSchema } from './define.ts'
+import { effectiveTierViews } from './injection.ts'
 import type { MemoryRuntime } from './runtime.ts'
-import { resolveEffective } from './scope.ts'
 import type { MemoryTier } from './store.ts'
 import { redactForModel, wrapUntrusted } from './untrusted.ts'
 
@@ -314,17 +314,20 @@ function renderPrompt(transcript: string, store: string): ContentBlock[] {
 
 /** Render only the effective cards for the child's prompt. */
 function renderStore(runtime: MemoryRuntime, projectDir?: string | null): string {
-  const stores = runtime.enabledTiers(projectDir).map(tier => ({ tier, store: runtime.store(tier, projectDir) }))
-  const effective = new Set(
-    resolveEffective(stores.flatMap(({ store }) => store.entries()))
-      .groups.map(group => group.effective.id),
-  )
+  // Same effective view as injection, with every personal-topic subject in play
+  // so the child sees live topic cards instead of re-adding them.
+  const views = effectiveTierViews(runtime, projectDir, runtime.currentTime(), { includeAllPersonalTopics: true })
   const parts: string[] = []
-  for (const { tier, store } of stores) {
-    const entries = store.entries().filter(entry => effective.has(entry.id))
-    parts.push(`### ${tier} (${entries.length} entries)`)
-    if (entries.length === 0) parts.push('(empty)')
-    else for (const entry of entries) parts.push(`${entry.id}: ${redactForModel(entry.text)}`)
+  for (const view of views) {
+    parts.push(`### ${view.tier} (${view.entries.length} entries)`)
+    if (view.entries.length === 0) parts.push('(empty)')
+    else {
+      for (const entry of view.entries) {
+        try {
+          parts.push(`${entry.id}: ${redactForModel(entry.text)}`)
+        } catch { /* skip one malformed card, keep the rest */ }
+      }
+    }
     parts.push('')
   }
   return parts.join('\n').trimEnd() || '(no tier enabled)'
@@ -375,6 +378,19 @@ function awaitChildResult<T>(
       timer = setTimeout(() => finish(() => reject(new Error(`consolidation child timed out after ${timeoutMs}ms`))), timeoutMs)
     }
   })
+}
+
+/** Bound one disposal so a stuck child handle cannot hold the turn slot forever. */
+async function disposeWithin(dispose: () => void | Promise<void>, timeoutMs = 5_000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      Promise.resolve().then(dispose),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs) }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
 }
 
 /** Join the child's final assistant output text blocks. */
@@ -530,11 +546,14 @@ export async function runChildConsolidation(
       const cancelled = input.signal.aborted || input.lifetimeSignal?.aborted === true
         || detail.includes('timed out') || detail.includes('cancelled')
       if (cancelled) {
-        // Keep the cancelled reservation until the late promise settles so a
-        // host that creates the child after the timeout is rejected, not run.
+        // Free the session mapping now so a start promise that never settles
+        // cannot leak pendingChildren/consolidatorIds forever. The canceled id
+        // stays registered as a tombstone in the plugin's agent/created listener
+        // (fail closed), and a late instance is disposed without being awaited.
+        reservation.release()
         startPromise.then(
-          late => { try { void late.dispose() } catch { /* best effort */ } reservation.release() },
-          () => reservation.release(),
+          late => { void disposeWithin(() => late.dispose()).catch(() => {}) },
+          () => {},
         )
         throw new ChildStartError(`consolidation child start timed out or was cancelled: ${detail}`)
       }
@@ -547,7 +566,7 @@ export async function runChildConsolidation(
       }
     }
     if (!reservation.isNarrowed()) {
-      try { await started.dispose() } catch { /* already releasing */ }
+      try { await disposeWithin(() => started.dispose()) } catch { /* already releasing */ }
       reservation.cancel()
       reservation.release()
       throw new ChildUnavailableError('the consolidation child was published without the memory-only tool restriction; refusing to run an un-narrowed child')
@@ -602,8 +621,10 @@ export async function runChildConsolidation(
     // by a stale cap.
     deps.runtime.disarmMutationBudget(budgetScope)
     // A run is one disposable delegation; always release it to reach quiescence.
+    // Disposal is bounded so a hung handle cannot keep the session's turn slot
+    // occupied forever.
     try {
-      await run.dispose()
+      await disposeWithin(() => run.dispose())
     } catch (error) {
       deps.warn(`consolidator disposal failed: ${error instanceof Error ? error.message : String(error)}`)
     }

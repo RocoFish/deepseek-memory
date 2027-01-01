@@ -20,7 +20,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { STORE_FILE, type MemoryRuntime } from './runtime.ts'
+import { MAX_STORE_FILE_BYTES, STORE_FILE, type MemoryRuntime } from './runtime.ts'
 import {
   assertSafeDirectory,
   assertSafeFile,
@@ -30,13 +30,16 @@ import {
 } from './path-guard.ts'
 import { detectScopeViolation } from './scope.ts'
 import type { MemoryTier, StoreFile } from './store.ts'
-import { MemoryError, MemoryStore } from './store.ts'
+import { MemoryError, MemoryStore, isValidTimestamp } from './store.ts'
 
 /** Directory (inside the auxiliary tier) holding snapshots. */
 export const SNAPSHOT_DIR = 'snapshots'
 
 /** Current snapshot file format. */
 export const SNAPSHOT_FORMAT = 1
+
+/** Refuse to read a snapshot larger than this (two bounded store files + JSON overhead). */
+export const MAX_SNAPSHOT_FILE_BYTES = 4 * 1_048_576
 
 /** Why a snapshot exists. */
 export type SnapshotKind = 'pre-op' | 'pre-restore' | 'daily' | 'weekly' | 'manual'
@@ -65,6 +68,8 @@ export interface SnapshotFile {
   readonly trigger: string
   /** Creation time, epoch milliseconds. */
   readonly createdAt: number
+  /** Project directory this snapshot's project tier came from, when known. */
+  readonly projectDir?: string
   /** Whole store files, keyed by tier; a disabled tier is simply absent. */
   readonly tiers: Partial<Record<MemoryTier, StoreFile>>
 }
@@ -75,6 +80,8 @@ export interface SnapshotMeta {
   readonly kind: SnapshotKind
   readonly trigger: string
   readonly createdAt: number
+  /** Project directory this snapshot's project tier came from, when known. */
+  readonly projectDir?: string
   /** Absolute path of the snapshot file. */
   readonly file: string
 }
@@ -151,6 +158,14 @@ function isSnapshotKind(value: unknown): value is SnapshotKind {
 /** Read a validated store file for one tier, when it exists and parses. */
 function readStoreFile(file: string, resolvedDir: string): StoreFile | undefined {
   if (!assertSafeFile(file, resolvedDir, 'the memory store')) return undefined
+  const stat = lstatSync(file, { throwIfNoEntry: false })
+  if (stat === undefined || stat.isSymbolicLink() || !stat.isFile()) return undefined
+  if (stat.size > MAX_STORE_FILE_BYTES) {
+    throw new MemoryError(
+      `memory store at ${file} is larger than ${MAX_STORE_FILE_BYTES} bytes; refusing to snapshot a polluted store.`,
+      'MEMORY_STORE_MALFORMED',
+    )
+  }
   let parsed: StoreFile
   try {
     parsed = JSON.parse(readFileSync(file, 'utf8')) as StoreFile
@@ -196,10 +211,11 @@ export function readCurrentStores(runtime: MemoryRuntime, projectDir?: string | 
 /**
  * Create one snapshot of the whole library as it exists on disk right now.
  *
- * The runtime cache is dropped first, so the captured state is exactly what a
- * restart would load. A deployment with nothing stored yet is refused rather
- * than snapshotted empty — restoring an empty snapshot would look like data
- * loss and be hard to distinguish from the real thing.
+ * The store files are read and validated directly from disk, so the captured
+ * state is exactly what a restart would load and a queued mutation is never
+ * disturbed. A deployment with nothing stored yet is refused rather than
+ * snapshotted empty — restoring an empty snapshot would look like data loss
+ * and be hard to distinguish from the real thing.
  */
 export function createSnapshot(
   runtime: MemoryRuntime,
@@ -217,7 +233,16 @@ export function createSnapshot(
     throw new MemoryError('there is no memory store on disk yet, so there is nothing to snapshot.', 'MEMORY_NOTHING_TO_SNAPSHOT')
   }
   const id = `${kind}-${new Date(now).toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`
-  const payload: SnapshotFile = { snapshotVersion: SNAPSHOT_FORMAT, id, kind, trigger, createdAt: now, tiers }
+  const projectDirForSnapshot = runtime.projectDirectoryFor(projectDir)
+  const payload: SnapshotFile = {
+    snapshotVersion: SNAPSHOT_FORMAT,
+    id,
+    kind,
+    trigger,
+    createdAt: now,
+    ...(projectDirForSnapshot === undefined ? {} : { projectDir: projectDirForSnapshot }),
+    tiers,
+  }
   const initialLocation = snapshotLocation(runtime, projectDir)
   ensureSafeDirectory(initialLocation.dir, initialLocation.expectedDir, 'the snapshots directory')
   // Re-validate after creation, then keep the validated real directory for
@@ -263,7 +288,14 @@ export function createSnapshot(
     }
   } catch { /* best effort */ }
   pruneSnapshots(runtime, projectDir)
-  return { id, kind, trigger, createdAt: now, file }
+  return {
+    id,
+    kind,
+    trigger,
+    createdAt: now,
+    ...(projectDirForSnapshot === undefined ? {} : { projectDir: projectDirForSnapshot }),
+    file,
+  }
 }
 
 /** Every snapshot, newest first. A missing directory is an empty list, not an error. */
@@ -277,6 +309,7 @@ export function listSnapshots(runtime: MemoryRuntime, projectDir?: string | null
     const file = join(dir, name)
     const stat = lstatSync(file, { throwIfNoEntry: false })
     if (stat === undefined || stat.isSymbolicLink() || !stat.isFile()) continue
+    if (stat.size > MAX_SNAPSHOT_FILE_BYTES) continue
     try {
       const resolvedFile = realpathSync(file)
       if (resolvedFile !== join(location.resolvedDir, name)) continue
@@ -286,12 +319,14 @@ export function listSnapshots(runtime: MemoryRuntime, projectDir?: string | null
         || !SNAPSHOT_ID_PATTERN.test(parsed.id)
         || !isSnapshotKind(parsed.kind)
         || typeof parsed.trigger !== 'string'
-        || typeof parsed.createdAt !== 'number' || !Number.isFinite(parsed.createdAt)) continue
+        || !isValidTimestamp(parsed.createdAt)
+        || (parsed.projectDir !== undefined && typeof parsed.projectDir !== 'string')) continue
       metas.push({
         id: parsed.id,
         kind: parsed.kind,
         trigger: parsed.trigger,
         createdAt: parsed.createdAt,
+        ...(parsed.projectDir === undefined ? {} : { projectDir: parsed.projectDir }),
         file,
       })
     } catch { /* a half-written snapshot is skipped, not fatal */ }
@@ -319,6 +354,9 @@ export function loadSnapshot(runtime: MemoryRuntime, id: string, projectDir?: st
   if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
     throw new MemoryError(`snapshot at ${file} is a symlink or not a regular file and was not read.`, 'MEMORY_SNAPSHOT_MALFORMED')
   }
+  if (fileStat.size > MAX_SNAPSHOT_FILE_BYTES) {
+    throw new MemoryError(`snapshot at ${file} is larger than ${MAX_SNAPSHOT_FILE_BYTES} bytes and was not read.`, 'MEMORY_SNAPSHOT_MALFORMED')
+  }
   const resolvedFile = realpathSync(file)
   if (resolvedFile !== join(location.resolvedDir, `${id}.json`)) {
     throw new MemoryError(`snapshot at ${file} resolves outside the snapshots directory and was not read.`, 'MEMORY_SNAPSHOT_MALFORMED')
@@ -334,7 +372,8 @@ export function loadSnapshot(runtime: MemoryRuntime, id: string, projectDir?: st
   }
   if (parsed.snapshotVersion !== SNAPSHOT_FORMAT || typeof parsed.id !== 'string' || parsed.id !== id
     || !isSnapshotKind(parsed.kind) || typeof parsed.trigger !== 'string'
-    || typeof parsed.createdAt !== 'number' || !Number.isFinite(parsed.createdAt)
+    || !isValidTimestamp(parsed.createdAt)
+    || (parsed.projectDir !== undefined && typeof parsed.projectDir !== 'string')
     || parsed.tiers === null || typeof parsed.tiers !== 'object' || Array.isArray(parsed.tiers)) {
     throw new MemoryError(`snapshot at ${file} is malformed or uses an unsupported format.`, 'MEMORY_SNAPSHOT_MALFORMED')
   }
@@ -354,7 +393,9 @@ export function loadSnapshot(runtime: MemoryRuntime, id: string, projectDir?: st
       throw new MemoryError(`snapshot at ${file} holds no entries array for its ${tierName} tier.`, 'MEMORY_SNAPSHOT_MALFORMED')
     }
     const store = new MemoryStore(tierName, runtime.storeLimits())
-    store.load(tierFile, `snapshot ${id} (${tierName} tier)`)
+    // allowLiveOverflow: a snapshot taken before maxEntries was lowered must
+    // remain loadable so the user can restore back down to the new cap.
+    store.load(tierFile, `snapshot ${id} (${tierName} tier)`, { allowLiveOverflow: true })
     const violations = store.entries().filter(entry => detectScopeViolation(entry, tierName))
     if (violations.length > 0) {
       throw new MemoryError(

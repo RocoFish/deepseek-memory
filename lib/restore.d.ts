@@ -1,31 +1,3 @@
-/**
- * Restore: see exactly what a snapshot would change, then change only what
- * was confirmed — never the other way around.
- *
- * The four-step contract, fixed before any code was written:
- *
- * 1. pick a snapshot;
- * 2. get a **preview** — the diff between the snapshot and the current
- *    library, in four buckets;
- * 3. confirm item by item or in batch;
- * 4. only then: back the current library up as `pre-restore`, and write.
- *
- * The preview is what makes restore safe, so the four buckets are defined by
- * what they cost you:
- *
- * - `added` — in the snapshot, gone now. Restoring re-adds; riskless.
- * - `removed` — created after the snapshot. Restoring deletes; riskless for
- *   the snapshot's view, worth a glance for yours.
- * - `modified` — both sides have the card, it changed, and the current side
- *   has not moved since the snapshot. The snapshot's version is simply newer
- *   truth.
- * - `conflicts` — both sides have the card, it changed, **and the current
- *   card was edited after the snapshot was taken**. Overwriting it would
- *   destroy work the snapshot never saw; these are apply-only-if-explicitly
- *   picked, one by one.
- *
- * @module deepseek-memory/restore
- */
 import type { MemoryRuntime } from './runtime.ts';
 import type { MemoryTier, MemoryEntry, StoreFile } from './store.ts';
 import type { SnapshotFile } from './snapshot.ts';
@@ -60,11 +32,11 @@ export interface RestorePlan {
  * later (or was disabled at snapshot time) is out of scope for this restore.
  */
 export declare function diffRestore(snapshot: SnapshotFile, current: Partial<Record<MemoryTier, StoreFile>>): RestorePlan;
-/** One confirmed restore step: `tier:id:direction`, direction add|remove|modify. */
+/** One confirmed restore step: `tier:id:direction`, direction add|remove|modify|conflict. */
 export interface RestoreSelection {
     readonly tier: MemoryTier;
     readonly id: string;
-    readonly direction: 'add' | 'remove' | 'modify';
+    readonly direction: 'add' | 'remove' | 'modify' | 'conflict';
 }
 /**
  * Apply confirmed selections from one snapshot.

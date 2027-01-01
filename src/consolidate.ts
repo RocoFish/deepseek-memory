@@ -22,9 +22,9 @@ import type { GenerateOptions, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MemoryConfig } from './config.ts'
 import { describeDecision, evaluateGate, type GateDecision } from './gate.ts'
+import { effectiveTierViews } from './injection.ts'
 import { createMemoryUserMessage } from './message.ts'
 import type { MemoryRuntime } from './runtime.ts'
-import { resolveEffective } from './scope.ts'
 import { MemoryError, type MemoryTier } from './store.ts'
 import {
   ChildRunError,
@@ -79,17 +79,21 @@ If nothing should change, reply {"actions":[]}.`
 
 /** Render only effective cards for the consolidator's prompt. */
 function renderStore(runtime: MemoryRuntime, projectDir?: string | null): string {
-  const stores = runtime.enabledTiers(projectDir).map(tier => ({ tier, store: runtime.store(tier, projectDir) }))
-  const effective = new Set(
-    resolveEffective(stores.flatMap(({ store }) => store.entries()))
-      .groups.map(group => group.effective.id),
-  )
+  // Same effective view as injection, except every personal-topic subject is in
+  // play: the consolidator must see live topic cards or it will re-add facts it
+  // cannot see.
+  const views = effectiveTierViews(runtime, projectDir, runtime.currentTime(), { includeAllPersonalTopics: true })
   const parts: string[] = []
-  for (const { tier, store } of stores) {
-    const entries = store.entries().filter(entry => effective.has(entry.id))
-    parts.push(`### ${tier} (${entries.length} entries)`)
-    if (entries.length === 0) parts.push('(empty)')
-    else for (const entry of entries) parts.push(`${entry.id}: ${redactForModel(entry.text)}`)
+  for (const view of views) {
+    parts.push(`### ${view.tier} (${view.entries.length} entries)`)
+    if (view.entries.length === 0) parts.push('(empty)')
+    else {
+      for (const entry of view.entries) {
+        try {
+          parts.push(`${entry.id}: ${redactForModel(entry.text)}`)
+        } catch { /* skip one malformed card, keep the rest */ }
+      }
+    }
     parts.push('')
   }
   return parts.join('\n').trimEnd() || '(no tier enabled)'
@@ -557,6 +561,10 @@ export async function consolidateDirect(
     }
     if (rejected.length > 0) deps.warn(`consolidator proposed ${rejected.length} invalid action(s): ${rejected.join('; ')}`)
 
+    if (controller.signal.aborted) {
+      deps.warn('consolidation aborted before applying proposed actions')
+      return { ran: false, reason: 'consolidation aborted', applied: [], rejected: [] }
+    }
     const result = await applyActions(deps.runtime, actions, Date.now(), deps.projectDir)
     if (result.applied.length > 0) deps.log(`consolidated (${reason}): ${result.applied.join(', ')}`)
     return { ran: true, reason, applied: result.applied, rejected: [...rejected, ...result.rejected] }

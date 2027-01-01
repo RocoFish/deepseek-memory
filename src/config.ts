@@ -170,7 +170,7 @@ export function resolveConfig(raw: unknown): MemoryConfig {
     staleAfterDays: nonNegative(input.staleAfterDays, DEFAULT_CONFIG.staleAfterDays, LIMITS.staleAfterDays),
     projectStaleAfterDays: nonNegative(input.projectStaleAfterDays, DEFAULT_CONFIG.projectStaleAfterDays, LIMITS.staleAfterDays),
     tools: booleanOption(input.tools, DEFAULT_CONFIG.tools),
-    consolidation: input.consolidation === 'off' || input.consolidation === 'always'
+    consolidation: input.consolidation === 'off' || input.consolidation === 'always' || input.consolidation === 'gated'
       ? input.consolidation
       : DEFAULT_CONFIG.consolidation,
     minTurnsBetweenRuns: positive(input.minTurnsBetweenRuns, DEFAULT_CONFIG.minTurnsBetweenRuns, 0, LIMITS.minTurnsBetweenRuns),
