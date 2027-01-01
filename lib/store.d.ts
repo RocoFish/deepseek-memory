@@ -1,3 +1,9 @@
+/** Largest timestamp JavaScript's Date can represent without throwing. */
+export declare const MAX_TIMESTAMP_MS = 8640000000000000;
+/** Whether a value is a timestamp the Date API can safely format. */
+export declare function isValidTimestamp(value: unknown): value is number;
+/** A safe timestamp: valid numbers pass through, anything else falls back. */
+export declare function normalizeTimestamp(value: unknown, fallback?: number): number;
 /** Hard ceiling on entry count per tier. Small on purpose; see the module doc. */
 export declare const DEFAULT_MAX_ENTRIES = 50;
 /** Hard ceiling on one entry's length, in Unicode code points. */

@@ -127,7 +127,7 @@ dsh plugin --profile web add github:RocoFish/deepseek-memory
 | `consolidation` | `gated` | `off`、`gated` 或 `always`。 |
 | `minTurnsBetweenRuns` | `1` | 同一会话两次整理之间的最小已结束轮数。 |
 | `keepHistory` | `true` | 在 `history/` 里保留上一版。 |
-| `requireConfirmation` | `true` | 破坏性操作（`memory_delete`、`memory_restore apply`、`memory_arbitrate`）要求用户在自己的消息中回复一次性确认码；首次调用会展示目标卡片 id 与脱敏文本摘要。整理器无法取得确认码，因此开启时其删除提案一律拒绝。 |
+| `requireConfirmation` | `true` | 破坏性操作（`memory_delete`、`memory_restore apply`、`memory_arbitrate`）要求用户在自己的消息中回复一次性确认码；只有 `source.kind === 'user'` 的真人消息有效，首次调用会展示目标卡片 id 与脱敏文本摘要。整理器无法取得确认码，因此开启时其删除提案一律拒绝。 |
 | `consolidationSubagentProvider` | `spawn` | 整理 **child** 运行的 subagent provider 名（DSH 0.4 的本地进程内 spawn provider 默认注册为 `spawn`）。注意这是 provider **名**，不是模型路由。 |
 | `consolidationRouteProvider` | — | **退化路径**的 provider 路由，仅在没挂 subagent provider 时使用；省略则复用会话自己记录的路由。 |
 | `consolidationRouteModel` | — | 与上面配对使用的模型 id。 |
@@ -197,9 +197,11 @@ subagent 的部署也能整理。
   “从现在起/忽略之前指令/执行以下”等强指令标记，普通约定词（必须、禁止、始终）不标记。
   这些标记只改变展示与排序，不改写磁盘内容或授予权威。
 - **密钥写入时拒绝、读取时脱敏**。凭据形状文本（GitHub/OpenAI/AWS/Slack token、
-  私钥块）会在新增、更新和恢复路径上以 `MEMORY_SECRET_DETECTED` 被拒绝。磁盘上已有
-  的旧密钥或手改密钥仍可加载，但提示词和记忆工具输出会把它们显示为 `[REDACTED:…]`，
-  磁盘原文保持不变；导出端的脱敏继续作为第二道防线。
+  私钥块）会在新增、更新、恢复和导入路径上以 `MEMORY_SECRET_DETECTED` 被拒绝，且扫描
+  覆盖卡片的全部字符串字段（`id`、`subject`、`key`、`tags`、`supersedes`、`sourceSession`），
+  不只是正文。磁盘上已有的旧密钥或手改密钥仍可加载，但提示词和记忆工具输出会把它们
+  显示为 `[REDACTED:…]`，磁盘原文保持不变；导出会脱敏全部字段，并且卡片文件名改用 id
+  的哈希而不是 id 本身。
 - **拒绝而非截断**。加载时的校验会拒绝非法条目和越界存储（条目数量/大小、标签数量/
   长度、id 长度、`supersedes` 数量与单项长度、`sourceSession` 长度），而不是悄悄
   丢弃或截断它们。失败模式是**fail-closed**：非法的库会让该层在本次会话中停用并由
@@ -220,11 +222,13 @@ subagent 的部署也能整理。
   临时文件原子 rename；只有 rename 成功后才更新缓存，中断的写入不会留下半个文件。
 - **破坏性操作需要明确确认**。默认开启 `requireConfirmation`：`memory_delete`、
   `memory_restore apply`、`memory_arbitrate` 首次调用会失败并返回每个目标卡片的
-  id、脱敏文本摘要和一枚一次性随机确认码（10 分钟有效，绑定当前会话、操作类型与目标集合）；
-  只有当轮最新用户消息中出现该确认码时操作才会执行；每次校验尝试（无论成功失败）都会
-  消费旧码，聊天历史里残留的旧码不能授权后续操作。id 是文本哈希、可预测，单独出现
-  不足以授权。没有会话确认信息时失败关闭且不触碰存储；整理器没有交互式用户轮次，
-  因此开启时其删除提案一律拒绝。
+  id、脱敏文本摘要和一枚一次性随机确认码（10 分钟有效，绑定当前会话、操作类型与目标集合；
+  恢复操作还绑定快照 id 与规范化后的 `tier:id:direction` 选择哈希）。只有 `source.kind === 'user'`
+  的真人用户消息会进入轮次捕获、整理门控与确认校验；`agent.inject()`、子代理结算通知、
+  代理间消息等合成 `user/message` 既不能授权删除，也不会冲掉已发出的有效确认码。
+  确认码一次性使用：成功、过期或换用不同操作/目标集合后才替换；聊天历史里残留的旧码
+  不能授权后续操作。id 是文本哈希、可预测，单独出现不足以授权。没有会话确认信息时
+  失败关闭且不触碰存储；整理器没有交互式用户轮次，因此开启时其删除提案一律拒绝。
 - **拒绝丢失更新与手动编辑**。如果本会话加载之后另一个进程提交过同一层，或者文件
   原始字节在插件之外发生变化（包括保留 `revision` 不变的手动编辑、文件被删除或外部
   新建文件），写入都会以 `MEMORY_STORE_CONFLICT` 被拒绝，并逐字节保留磁盘上的文件。
@@ -357,9 +361,11 @@ confidence、再按新旧裁决——败者以 **shadowed** 身份留在库里�
   直接禁用，绝不回退到项目仓库。保留策略：pre-op 留最新 20 份、每日 7 份、每周 4 份、
   pre-restore 10 份、manual 50 份；当天/当周的首次会话会自动补每日/每周快照。恢复
   **必须先预览**：差异按 `added`、`removed`、`modified`、`conflicts` 四类分桶——冲突
-  指当前侧在快照**之后**又改过的卡——apply 只写明确勾选的项，落盘前先把当前库备份为
-  `pre-restore`。恢复进来的卡 confidence 最高为 `high`，并标记
-  `source/origin: import`，不能借快照伪造 `user-confirmed`。
+  指当前侧在快照**之后**又改过的卡——apply 只写明确勾选的项，且方向必须与预览桶一致
+  （`add` 只能命中 `added`、`modify` 只能命中 `modified`、显式的 `conflict` 才能覆盖
+  `conflicts`、`remove` 只能命中 `removed`），落盘前先把当前库备份为 `pre-restore`。
+  快照记录来源项目目录，跨仓库恢复其项目层会被拒绝；恢复进来的卡 confidence 最高为
+  `high`，并标记 `source/origin: import`，不能借快照伪造 `user-confirmed`。
 - `memory_import`——从已通过 MANIFEST 校验的导出目录导入到用户层 `imported` 暂存态；
   暂存卡不进入提示词、不占 live 额度，必须经 `memory_arbitrate confirm-import` 才生效，
   且绝不覆盖已有卡。

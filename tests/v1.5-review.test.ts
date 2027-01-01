@@ -145,12 +145,24 @@ test('stale entries are marked, ordered last, and ranked lower in conflicts', ()
   assert.equal(isStaleEntry(stale, now, 90), true)
   assert.equal(isStaleEntry(stale, now, 0), false, 'TTL 0 disables staleness')
 
-  const winner = resolveEffective([stale, fresh], {
+  const freshHigh = entry('m3', 'Uses yarn for installs', {
+    confidence: 'high',
+    key: 'package-manager',
+    updatedAt: now - DAY_MS,
+    lastVerifiedAt: now - DAY_MS,
+  })
+  const winner = resolveEffective([stale, fresh, freshHigh], {
     now,
     staleAfterDays: 90,
     assessInstructionRisk: true,
   })
-  assert.equal(winner.groups[0]!.effective.id, fresh.id, 'a stale high card loses to a fresh medium card')
+  assert.equal(winner.groups[0]!.effective.id, freshHigh.id, 'a stale high card loses to a fresh high card')
+  const winnerAgainstMedium = resolveEffective([stale, fresh], {
+    now,
+    staleAfterDays: 90,
+    assessInstructionRisk: true,
+  })
+  assert.equal(winnerAgainstMedium.groups[0]!.effective.id, stale.id, 'the penalty breaks ties within a confidence tier, never across tiers')
 
   const rendered = renderMemory([{
     tier: 'user',
@@ -299,11 +311,11 @@ test('destructive confirmation needs a one-time code, shows the target text, and
     box.runtime.noteSessionUserTexts('session-1', [`please delete ${id}`])
     const second = await fail()
     const code2 = codeOf(second)
-    assert.notEqual(code2, code1, 'a failed attempt consumes the old code and issues a fresh one')
+    assert.equal(code2, code1, 'a user message without the code keeps the pending code in force')
     box.runtime.noteSessionUserTexts('session-1', ['confirm AAAA-BBBB'])
     const third = await fail()
     const code3 = codeOf(third)
-    assert.notEqual(code3, code2)
+    assert.equal(code3, code1, 'a wrong code keeps the pending code until it is used or expires')
 
     box.runtime.noteSessionUserTexts('session-1', [`confirm ${code3.toLowerCase()}`])
     await remove.execute({ id, tier: 'user' }, exec)

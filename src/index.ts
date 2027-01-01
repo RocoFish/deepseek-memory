@@ -94,6 +94,12 @@ interface TurnState {
   agent: Agent | undefined
   /** The session's own model route, learned from its logged request headers. */
   route: { provider: string; model: string } | undefined
+  /**
+   * Whether this session has emitted explicit `turn/start` events. When it has,
+   * turn boundaries come from those events instead of guessing from assistant
+   * text having appeared, so an in-turn steer message never resets the capture.
+   */
+  turnMarked: boolean
 }
 
 /** The label shown as the tier heading in the injected prompt section. */
@@ -110,21 +116,47 @@ function textBlocks(content: unknown): string {
     .join('\n')
 }
 
+/** Read a message's producer source, when the host supplies one. */
+function messageSource(data: unknown): { kind: string | undefined; form: string | undefined } {
+  if (data === null || typeof data !== 'object') return { kind: undefined, form: undefined }
+  const source = (data as { source?: unknown }).source
+  if (source === null || typeof source !== 'object') return { kind: undefined, form: undefined }
+  const typed = source as { kind?: unknown; form?: unknown }
+  return {
+    kind: typeof typed.kind === 'string' ? typed.kind : undefined,
+    form: typeof typed.form === 'string' ? typed.form : undefined,
+  }
+}
+
+/**
+ * Whether a `user/message` event was written by the human user themselves.
+ *
+ * `user/message` carries both real prompts and synthetic context injected by
+ * `agent.inject()`, subagent settlement notices, and inter-agent messages; only
+ * `source.kind === 'user'` is the person. Missing source defaults to synthetic
+ * so an unknown producer can never authorize a destructive operation.
+ */
+function isHumanUserMessage(data: unknown): boolean {
+  const { kind, form } = messageSource(data)
+  if (kind !== 'user') return false
+  return form !== 'notice' && form !== 'relay'
+}
+
 /** Read one session event's contribution to the turn capture. */
-function eventText(event: unknown): { role: 'user' | 'assistant'; text: string } | undefined {
+function eventText(event: unknown): { role: 'user' | 'assistant'; text: string; humanUser: boolean } | undefined {
   if (event === null || typeof event !== 'object') return undefined
   const typed = event as { type?: unknown; data?: unknown }
   const data = (typed.data ?? {}) as { content?: unknown; message?: { content?: unknown } }
   if (typed.type === 'user/message') {
     const text = textBlocks(data.content)
-    return text === '' ? undefined : { role: 'user', text }
+    return text === '' ? undefined : { role: 'user', text, humanUser: isHumanUserMessage(data) }
   }
   if (typed.type === 'assistant/message') {
     // A cancelled turn finalizes a partial prefix with `interrupted: true`.
     // That half-reply is not a settled fact and must not be consolidated.
     if ((data as { interrupted?: unknown }).interrupted === true) return undefined
     const text = textBlocks(data.message?.content)
-    return text === '' ? undefined : { role: 'assistant', text }
+    return text === '' ? undefined : { role: 'assistant', text, humanUser: false }
   }
   return undefined
 }
@@ -147,6 +179,14 @@ function isSubagentAgent(agent: unknown): boolean {
 function readAgentCwd(agent: unknown): string | undefined {
   if (agent === null || typeof agent !== 'object') return undefined
   return readSessionCwd((agent as { session?: unknown }).session)
+}
+
+/** Whether a session event is the host's explicit turn boundary marker. */
+function isTurnStartEvent(event: unknown): boolean {
+  if (event === null || typeof event !== 'object') return false
+  const typed = event as { type?: unknown; data?: unknown }
+  if (typed.type !== 'turn/start') return false
+  return typed.data !== null && typeof typed.data === 'object'
 }
 
 /**
@@ -256,8 +296,22 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
    * own scope before the child's first prompt assembly.
    */
   const pendingChildren = new Map<string, { narrowed: boolean; canceled: boolean }>()
+  /**
+   * Canceled child ids kept as tombstones for a bounded grace period after the
+   * reservation is released. A late `agent/created` for one of these is still
+   * rejected fail-closed instead of publishing an un-narrowed child.
+   */
+  const canceledChildren = new Map<string, number>()
+  const CANCELED_CHILD_TOMBSTONE_MS = 10 * 60_000
+  const pruneCanceledChildren = (): void => {
+    const cutoff = Date.now() - CANCELED_CHILD_TOMBSTONE_MS
+    for (const [id, canceledAt] of canceledChildren) {
+      if (canceledAt < cutoff) canceledChildren.delete(id)
+    }
+  }
   const childRegistry: ChildRegistry = {
     reserve() {
+      pruneCanceledChildren()
       const id = randomUUID()
       const record = { narrowed: false, canceled: false }
       pendingChildren.set(id, record)
@@ -266,7 +320,10 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
         id,
         markNarrowed: () => { record.narrowed = true },
         isNarrowed: () => record.narrowed,
-        cancel: () => { record.canceled = true },
+        cancel: () => {
+          record.canceled = true
+          canceledChildren.set(id, Date.now())
+        },
         release: () => {
           pendingChildren.delete(id)
           consolidatorIds.delete(id)
@@ -289,6 +346,7 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
       cwd: undefined,
       agent: undefined,
       route: undefined,
+      turnMarked: false,
     }
     turns.set(sessionId, created)
     return created
@@ -395,21 +453,37 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
       state.route = route
       return
     }
+    if (isTurnStartEvent(event)) {
+      // The host tells us where a turn begins, so a mid-turn steer message after
+      // assistant text does not look like a new turn. Close the previous capture
+      // exactly as the old heuristic did, then start empty.
+      if (state.user.length > 0) {
+        if (state.assistant.length > 0 || state.consumed) state.turnsSinceRun += 1
+        state.user = []
+        state.assistant = []
+        state.consumed = false
+      }
+      state.turnMarked = true
+      return
+    }
     const contribution = eventText(event)
     if (contribution === undefined) return
     if (contribution.role === 'user') {
-      // A new turn begins only after the previous one has assistant output or
-      // has already been consumed. Consecutive user messages in the same turn
-      // are accumulated instead of discarding all but the last one.
-      if (state.user.length > 0 && (state.assistant.length > 0 || state.consumed)) {
+      // Synthetic user/message events (agent.inject notices, subagent
+      // settlement relays, inter-agent messages) are not the user's own words:
+      // they must not feed the gate, turn capture, or destructive confirmation.
+      if (!contribution.humanUser) return
+      // Fallback for hosts that send no turn/start events: a new turn begins
+      // once the previous one has assistant output or has already been consumed.
+      if (!state.turnMarked && state.user.length > 0 && (state.assistant.length > 0 || state.consumed)) {
         state.turnsSinceRun += 1
         state.user = []
         state.assistant = []
         state.consumed = false
       }
       state.user.push(contribution.text)
-      // Confirmation checks only the latest user message, never accumulated
-      // older turns; the turn capture keeps the full list for the gate.
+      // Confirmation checks only the latest human user message, never
+      // accumulated older turns; the turn capture keeps the full list for the gate.
       runtime.noteSessionUserTexts(sessionId, [contribution.text])
     } else {
       state.assistant.push(contribution.text)
@@ -484,6 +558,10 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
       narrowConsolidatorChild(agent)
       record.narrowed = true
       return undefined
+    }
+    if (canceledChildren.has(id)) {
+      canceledChildren.delete(id)
+      throw new Error('MEMORY_CHILD_UNAVAILABLE: the consolidation child activation was cancelled before it was published')
     }
     const existing = turns.get(id)
     if (existing !== undefined) {
@@ -603,6 +681,7 @@ export function apply(ctx: Context, rawConfig?: unknown): () => void {
     warnedRelativeCwd.clear()
     pendingChildren.clear()
     consolidatorIds.clear()
+    canceledChildren.clear()
     runtime.disarmAllMutationBudgets()
     runtime.clearSessionUserTexts()
   }

@@ -8,7 +8,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { assertExportTarget, verifyExport } from './export.ts'
 import type { MemoryRuntime } from './runtime.ts'
-import { containsSecret } from './secrets.ts'
+import { firstSecretField } from './secrets.ts'
 import { snapshotExportsRoot } from './snapshot.ts'
 import { MemoryError, MemoryStore, STORE_FORMAT, type MemoryEntry } from './store.ts'
 
@@ -74,10 +74,18 @@ export async function importExportDirectory(
   }
 
   const staged: MemoryEntry[] = validation.entries().map(entry => {
-    const fields = [entry.id, entry.subject, entry.key, entry.text, ...entry.tags]
-    if (fields.some(value => containsSecret(value))) {
+    const secret = firstSecretField({
+      id: entry.id,
+      subject: entry.subject,
+      key: entry.key,
+      text: entry.text,
+      tags: entry.tags,
+      supersedes: entry.supersedes,
+      sourceSession: entry.sourceSession,
+    })
+    if (secret !== undefined) {
       throw new MemoryError(
-        `export ${dir} contains credential-shaped text in card ${entry.id}; refusing to import it.`,
+        `export ${dir} contains credential-shaped text (${secret.label}) in card ${entry.id} field ${secret.field}; refusing to import it.`,
         'MEMORY_SECRET_DETECTED',
       )
     }
@@ -98,14 +106,18 @@ export async function importExportDirectory(
   await runtime.commitMutation('user', projectDir, (store) => {
     const existingIds = new Set(store.entries().map(entry => entry.id))
     const existingTexts = new Set(store.entries().map(entry => entry.text.trim().toLowerCase()))
-    const seen = new Set<string>()
+    const seenIds = new Set<string>()
+    const seenTexts = new Set<string>()
     for (const entry of staged) {
       const textKey = entry.text.trim().toLowerCase()
-      if (seen.has(entry.id) || existingIds.has(entry.id) || existingTexts.has(textKey)) {
+      if (seenIds.has(entry.id) || seenTexts.has(textKey) || existingIds.has(entry.id) || existingTexts.has(textKey)) {
         skipped.push(entry.id)
         continue
       }
-      seen.add(entry.id)
+      seenIds.add(entry.id)
+      seenTexts.add(textKey)
+      existingIds.add(entry.id)
+      existingTexts.add(textKey)
       store.upsertRestored(entry)
       imported.push(entry.id)
     }

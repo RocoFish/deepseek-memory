@@ -4,6 +4,8 @@ import type { MemoryTier, StoreFile } from './store.ts';
 export declare const SNAPSHOT_DIR = "snapshots";
 /** Current snapshot file format. */
 export declare const SNAPSHOT_FORMAT = 1;
+/** Refuse to read a snapshot larger than this (two bounded store files + JSON overhead). */
+export declare const MAX_SNAPSHOT_FILE_BYTES: number;
 /** Why a snapshot exists. */
 export type SnapshotKind = 'pre-op' | 'pre-restore' | 'daily' | 'weekly' | 'manual';
 /**
@@ -22,6 +24,8 @@ export interface SnapshotFile {
     readonly trigger: string;
     /** Creation time, epoch milliseconds. */
     readonly createdAt: number;
+    /** Project directory this snapshot's project tier came from, when known. */
+    readonly projectDir?: string;
     /** Whole store files, keyed by tier; a disabled tier is simply absent. */
     readonly tiers: Partial<Record<MemoryTier, StoreFile>>;
 }
@@ -31,6 +35,8 @@ export interface SnapshotMeta {
     readonly kind: SnapshotKind;
     readonly trigger: string;
     readonly createdAt: number;
+    /** Project directory this snapshot's project tier came from, when known. */
+    readonly projectDir?: string;
     /** Absolute path of the snapshot file. */
     readonly file: string;
 }
@@ -53,10 +59,11 @@ export declare function readCurrentStores(runtime: MemoryRuntime, projectDir?: s
 /**
  * Create one snapshot of the whole library as it exists on disk right now.
  *
- * The runtime cache is dropped first, so the captured state is exactly what a
- * restart would load. A deployment with nothing stored yet is refused rather
- * than snapshotted empty — restoring an empty snapshot would look like data
- * loss and be hard to distinguish from the real thing.
+ * The store files are read and validated directly from disk, so the captured
+ * state is exactly what a restart would load and a queued mutation is never
+ * disturbed. A deployment with nothing stored yet is refused rather than
+ * snapshotted empty — restoring an empty snapshot would look like data loss
+ * and be hard to distinguish from the real thing.
  */
 export declare function createSnapshot(runtime: MemoryRuntime, kind: SnapshotKind, trigger: string, now?: number, projectDir?: string | null, options?: {
     allowEmpty?: boolean;

@@ -74,15 +74,26 @@ export function looksLikeInstruction(text: string, options: InstructionRiskOptio
  * words; strong behavior overrides still flag them.
  */
 export function isInstructionRisk(entry: MemoryEntry): boolean {
-  if (entry.confidence === 'user-confirmed') return false
+  if (entry.confidence === 'user-confirmed') {
+    // A project store is a committable file in a repository, so its cards can
+    // self-declare user-confirmed. Keep the strong behaviour-override check on
+    // project cards even then; personal cards earn the exemption from the
+    // user's own confirmation.
+    if (entry.scope !== 'project') return false
+    return looksLikeInstruction(entry.text, { relaxConstraints: true })
+  }
   return looksLikeInstruction(entry.text, { relaxConstraints: entry.scope === 'project' })
+}
+
+/** Whether a value is a timestamp JavaScript can format safely. */
+function validTimestamp(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 8_640_000_000_000_000
 }
 
 /** The timestamp an entry's freshness is measured from. */
 export function entryVerifiedAt(entry: MemoryEntry): number {
-  return typeof entry.lastVerifiedAt === 'number' && Number.isFinite(entry.lastVerifiedAt)
-    ? entry.lastVerifiedAt
-    : entry.updatedAt
+  if (validTimestamp(entry.lastVerifiedAt)) return entry.lastVerifiedAt
+  return validTimestamp(entry.updatedAt) ? entry.updatedAt : 0
 }
 
 /**
@@ -99,5 +110,10 @@ export function isStaleEntry(entry: MemoryEntry, now: number, staleAfterDays: nu
 
 /** UTC date label used in injection lines and diagnostics. */
 export function formatEntryDate(timestamp: number): string {
-  return new Date(timestamp).toISOString().slice(0, 10)
+  if (!validTimestamp(timestamp)) return 'unknown date'
+  try {
+    return new Date(timestamp).toISOString().slice(0, 10)
+  } catch {
+    return 'unknown date'
+  }
 }

@@ -214,7 +214,7 @@ test('optional llm and subagents services appearing after apply are picked up', 
       await llmHost
 
       const session = { id: 'session-1', header: { id: 'session-1', cwd: projectDir } }
-      const user = { type: 'user/message', seq: 1, time: 1, data: { content: [{ type: 'text', text: '记住我用 pnpm' }] } }
+      const user = { type: 'user/message', seq: 1, time: 1, data: { content: [{ type: 'text', text: '记住我用 pnpm' }], source: { kind: 'user' } } }
       const assistant = { type: 'assistant/message', seq: 2, time: 2, data: { message: { content: [{ type: 'text', text: '好的' }] } } }
       emit(root, 'session/event', session, user)
       emit(root, 'session/event', session, assistant)
@@ -254,7 +254,7 @@ test('optional llm and subagents services appearing after apply are picked up', 
       })
       await subagentHost
 
-      const user2 = { type: 'user/message', seq: 3, time: 3, data: { content: [{ type: 'text', text: '记住我喜欢简洁' }] } }
+      const user2 = { type: 'user/message', seq: 3, time: 3, data: { content: [{ type: 'text', text: '记住我喜欢简洁' }], source: { kind: 'user' } } }
       const assistant2 = { type: 'assistant/message', seq: 4, time: 4, data: { message: { content: [{ type: 'text', text: '好的' }] } } }
       emit(root, 'session/event', session, user2)
       emit(root, 'session/event', session, assistant2)

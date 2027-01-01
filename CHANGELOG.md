@@ -2,6 +2,61 @@
 
 Notable changes to `deepseek-memory`. Versions follow [semver](https://semver.org/).
 
+## 2.0.3
+
+Security and correctness fixes from the DSH 0.4 code review.
+
+**Security / confirmation**
+
+- `user/message` events are now classified by `source`: only human messages
+  (`source.kind === 'user'`, excluding `notice`/`relay` forms) feed turn capture,
+  the consolidation gate, or destructive-action confirmation. Subagent settlement
+  notices and inter-agent messages can no longer authorize a delete or gate a run.
+- Confirmation codes stay in force while valid for the exact operation and target
+  set: a synthetic or unrelated message no longer invalidates a code the user is
+  about to paste. Codes are still single-use, expire after 10 minutes, and are
+  replaced when the operation or target set changes.
+- `memory_restore` confirmation now binds the snapshot id and the normalized
+  `tier:id:direction` selection hash (targets keyed by `tier:id`), and restore
+  validates each direction against the preview buckets (`add` → `added`,
+  `modify` → `modified`, `remove` → `removed`, explicit `conflict` → conflicts).
+- Credential scanning covers every stored string field (`id`, `subject`, `key`,
+  `tags`, `supersedes`, `sourceSession`), not only `text`; export redacts every
+  field and names card files by a hash of the id; import and restore check all
+  fields; `memory_arbitrate confirm-import` refuses a card whose text duplicates a
+  live card in the target tier.
+
+**Correctness**
+
+- Unified effective-view resolution across injection, arbitration, and both
+  consolidator prompts: scope-violating cards never win, and personal-topic cards
+  are visible to the consolidator instead of disappearing from its "Current
+  memory".
+- The store cache now verifies the on-disk fingerprint on every read, so a hand
+  edit or deletion becomes visible on the next prompt/list/consolidation without
+  waiting for a write conflict or restart.
+- `merge` supersedes sources before adding the merged card (works at the live
+  entry cap), and pre-checks tag union, source count, and merged text length
+  before taking a pre-op snapshot; `adopt` and `adjudicate` enforce the
+  `supersedes` limit up front.
+- `update` allows metadata edits on coexisting same-text cards; `import` dedupes
+  both ids and texts within one batch; snapshot loading and restore respect the
+  recovery `liveCommitCeiling` when `maxEntries` was lowered.
+- Out-of-range timestamps are normalized on load and safely formatted at render
+  time; one unreadable tier or malformed card is isolated instead of emptying the
+  whole injected section.
+- `renderMemory`/ranking: stale/instruction penalties now break ties only inside a
+  confidence tier (a penalized `user-confirmed` card still beats fresh inference);
+  project cards that self-declare `user-confirmed` still undergo the strong
+  instruction check.
+- Snapshots record their source `projectDir`; restoring a project tier into a
+  different repository is refused. Snapshot/export reclamation and verification
+  enforce byte ceilings; reserved Windows device names are rejected as ids;
+  duplicate ids in one store file are rejected; tags are cleaned before the count
+  check; new `turn/start` boundaries keep in-turn steer messages in one capture;
+  consolidation disposes a hung child with a bounded timeout and clears its
+  session mapping immediately (with a fail-closed canceled tombstone).
+
 ## 2.0.2
 
 Fix Cordis 4.3 service injection gating on DSH 0.4.

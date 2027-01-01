@@ -180,12 +180,12 @@ export interface CommitResult<T = undefined> {
 /**
  * Owns both tiers' files and every mutation to them.
  *
- * Reads are cached per tier for the life of the plugin: the files are small, and
- * re-reading them on every prompt assembly would put filesystem work on the
- * request path. Paths are never trusted from the cache: every read and write
- * resolves and validates the directory and file again. The cache is refreshed
- * at the start of each consolidation and whenever a tool mutates, so external
- * edits become visible at those points.
+ * Reads are cached per tier, and every lookup checks the file bytes against the
+ * cached fingerprint before trusting the cache. A hand edit or deletion on disk
+ * therefore becomes visible on the next prompt assembly, list, or consolidation
+ * instead of waiting for a write conflict or a process restart. Paths are never
+ * trusted from the cache: every read and write resolves and validates the
+ * directory and file again.
  */
 export class MemoryRuntime {
   #stores = new Map<string, MemoryStore>()
@@ -377,9 +377,13 @@ export class MemoryRuntime {
     // Validate the current path even on a cache hit, so a directory swapped for
     // a symlink is refused rather than used for a later read or write.
     const location = this.#location(tier, projectDir)
+    const bytes = this.#readStoreBytes(location)
+    const fingerprint = fingerprintBytes(bytes)
     const cached = this.#stores.get(key)
-    if (cached !== undefined) return cached
-    const store = this.#loadStoreFromBytes(location, this.#readStoreBytes(location))
+    // The disk is the source of truth: a manual edit or deletion invalidates
+    // the cached copy on the very next read instead of living on until a write.
+    if (cached !== undefined && cached.diskFingerprint === fingerprint) return cached
+    const store = this.#loadStoreFromBytes(location, bytes)
     this.#stores.set(key, store)
     return store
   }
@@ -531,28 +535,30 @@ export class MemoryRuntime {
     const idsKey = JSON.stringify(ids)
     const now = this.#now()
     const texts = this.#sessionUserTexts.get(agentId) ?? []
-    const pending = this.#sessionConfirmations.get(agentId)
-    if (pending !== undefined) {
-      // Any confirmation attempt consumes the pending code. A matching
-      // operation whose code is in the current user message succeeds; every
-      // other attempt invalidates it and issues a fresh code.
-      const matches = pending.expiresAt > now
-        && pending.op === op
-        && pending.idsKey === idsKey
-      if (matches && containsConfirmationCode(texts.join('\n'), pending.code)) {
-        this.#sessionConfirmations.delete(agentId)
-        this.#sessionUserTexts.delete(agentId)
-        return
-      }
-      this.#sessionConfirmations.delete(agentId)
+    let pending = this.#sessionConfirmations.get(agentId)
+    // An expired code, or one issued for a different operation or target set,
+    // is replaced. A still-valid code for this exact operation stays in force
+    // when the user's message simply does not contain it yet: a model retry or
+    // an interleaved synthetic message must not invalidate a code the user is
+    // about to paste.
+    if (pending !== undefined
+      && !(pending.expiresAt > now && pending.op === op && pending.idsKey === idsKey)) {
+      pending = undefined
     }
-    const code = newConfirmationCode()
-    this.#sessionConfirmations.set(agentId, {
-      op,
-      idsKey,
-      code,
-      expiresAt: now + CONFIRMATION_TTL_MS,
-    })
+    if (pending !== undefined && containsConfirmationCode(texts.join('\n'), pending.code)) {
+      this.#sessionConfirmations.delete(agentId)
+      this.#sessionUserTexts.delete(agentId)
+      return
+    }
+    const code = pending?.code ?? newConfirmationCode()
+    if (pending === undefined) {
+      this.#sessionConfirmations.set(agentId, {
+        op,
+        idsKey,
+        code,
+        expiresAt: now + CONFIRMATION_TTL_MS,
+      })
+    }
     const lines = targets.map(target => `- ${target.id}: "${summarizeTargetText(target.text)}"`)
     const summary = targets
       .map(target => `${target.id} ("${summarizeTargetText(target.text)}")`)

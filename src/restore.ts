@@ -26,12 +26,13 @@
  *
  * @module deepseek-memory/restore
  */
+import { resolve } from 'node:path'
 import type { MemoryRuntime } from './runtime.ts'
 import type { MemoryTier, MemoryEntry, StoreFile } from './store.ts'
 import { MemoryError } from './store.ts'
-import { containsSecret } from './secrets.ts'
+import { firstSecretField } from './secrets.ts'
 import type { SnapshotFile } from './snapshot.ts'
-import { createSnapshot } from './snapshot.ts'
+import { createSnapshot, readCurrentStores } from './snapshot.ts'
 
 /** What one tier's restore would touch. */
 export interface TierRestoreDiff {
@@ -114,11 +115,17 @@ export function diffRestore(snapshot: SnapshotFile, current: Partial<Record<Memo
   return { snapshotId: snapshot.id, snapshotCreatedAt: snapshot.createdAt, tiers }
 }
 
-/** One confirmed restore step: `tier:id:direction`, direction add|remove|modify. */
+/** One confirmed restore step: `tier:id:direction`, direction add|remove|modify|conflict. */
 export interface RestoreSelection {
   readonly tier: MemoryTier
   readonly id: string
-  readonly direction: 'add' | 'remove' | 'modify'
+  readonly direction: 'add' | 'remove' | 'modify' | 'conflict'
+}
+
+/** Normalize a project path for cross-project snapshot comparison. */
+function projectKey(directory: string): string {
+  const resolved = resolve(directory)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
 /**
@@ -153,6 +160,18 @@ export async function applyRestore(
       )
     }
   }
+  const currentProject = runtime.projectDirectoryFor(projectDir)
+  if (snapshot.projectDir !== undefined
+    && currentProject !== undefined
+    && projectKey(snapshot.projectDir) !== projectKey(currentProject)) {
+    for (const selection of selections) {
+      if (selection.tier !== 'project') continue
+      throw new MemoryError(
+        `snapshot ${snapshot.id} was taken in project ${snapshot.projectDir}, not ${currentProject}; refusing to restore its project tier into another repository. Restore user-tier cards only, or use a snapshot taken here.`,
+        'MEMORY_RESTORE_CROSS_PROJECT',
+      )
+    }
+  }
   const byTier = new Map<MemoryTier, RestoreSelection[]>()
   for (const selection of selections) {
     const bucket = byTier.get(selection.tier)
@@ -161,15 +180,22 @@ export async function applyRestore(
   }
 
   // Validate every selection before backing up or mutating any store, so a bad
-  // token, secret-shaped card, or over-limit result cannot leave earlier
-  // selections half-applied.
+  // token, secret-shaped card, direction/bucket mismatch, or over-limit result
+  // cannot leave earlier selections half-applied.
+  const plan = diffRestore(snapshot, readCurrentStores(runtime, projectDir))
+  const planByTier = new Map(plan.tiers.map(tier => [tier.tier, tier]))
   const snapshotEntriesByTier = new Map<MemoryTier, Map<string, MemoryEntry>>()
   for (const tier of byTier.keys()) {
     snapshotEntriesByTier.set(tier, new Map((snapshot.tiers[tier]?.entries ?? []).map(entry => [entry.id, entry])))
   }
-  const maxEntries = runtime.storeLimits().maxEntries
   for (const [tier, tierSelections] of byTier) {
     const store = runtime.store(tier, projectDir)
+    const diff = planByTier.get(tier)
+    const addedIds = new Set((diff?.added ?? []).map(entry => entry.id))
+    const removedIds = new Set((diff?.removed ?? []).map(entry => entry.id))
+    const modifiedIds = new Set((diff?.modified ?? []).map(entry => entry.id))
+    const conflictIds = new Set((diff?.conflicts ?? []).map(conflict => conflict.id))
+    const ceiling = store.liveCommitCeiling
     let liveCount = store.liveCount
     for (const selection of tierSelections) {
       const current = store.entries().find(entry => entry.id === selection.id)
@@ -178,6 +204,12 @@ export async function applyRestore(
           throw new MemoryError(
             `there is no memory entry with id ${selection.id}. Call memory_list to see the current ids.`,
             'MEMORY_ENTRY_NOT_FOUND',
+          )
+        }
+        if (!removedIds.has(selection.id)) {
+          throw new MemoryError(
+            `${selection.id} is not in the snapshot's removed bucket for the ${tier} tier; refusing a direction that would not do what the preview promised. Re-run the preview and use its exact tokens.`,
+            'MEMORY_RESTORE_DIRECTION_MISMATCH',
           )
         }
         if (current.scope !== 'imported' && (current.status === 'active' || current.status === 'disputed')) liveCount -= 1
@@ -190,18 +222,30 @@ export async function applyRestore(
           'MEMORY_RESTORE_NOT_IN_SNAPSHOT',
         )
       }
-      if (containsSecret(entry.text)) {
+      const bucketMatches = selection.direction === 'add'
+        ? addedIds.has(selection.id)
+        : selection.direction === 'modify'
+          ? modifiedIds.has(selection.id)
+          : conflictIds.has(selection.id)
+      if (!bucketMatches) {
         throw new MemoryError(
-          'restoring this card would write credential-shaped text into memory; refusing to restore it.',
+          `${selection.id} in the ${tier} tier does not match direction "${selection.direction}"; add only applies to added cards, modify to modified cards, conflict to explicitly confirmed conflicts. Re-run the preview and use its exact tokens.`,
+          'MEMORY_RESTORE_DIRECTION_MISMATCH',
+        )
+      }
+      const secret = firstSecretField(entry)
+      if (secret !== undefined) {
+        throw new MemoryError(
+          `restoring this card would write credential-shaped text (${secret.label}) in ${secret.field} into memory; refusing to restore it.`,
           'MEMORY_SECRET_DETECTED',
         )
       }
       if (current !== undefined && current.scope !== 'imported' && (current.status === 'active' || current.status === 'disputed')) liveCount -= 1
       if (entry.scope !== 'imported' && (entry.status === 'active' || entry.status === 'disputed')) liveCount += 1
     }
-    if (liveCount > maxEntries) {
+    if (liveCount > ceiling) {
       throw new MemoryError(
-        `applying these selections would leave ${liveCount} live entries in the ${tier} tier, above the configured maximum of ${maxEntries}. Select more removals or fewer restorations first.`,
+        `applying these selections would leave ${liveCount} live entries in the ${tier} tier, above the allowed ceiling of ${ceiling}. Select more removals or fewer restorations first.`,
         'MEMORY_STORE_FULL',
       )
     }

@@ -118,7 +118,10 @@ function pickWinner(
   decidedBy: 'scope' | 'confidence' | 'recency'
 } {
   type Choice = { entry: MemoryEntry; index: number }
-  const rank = (entry: MemoryEntry): number => CONFIDENCE_PRECEDENCE[entry.confidence] + penalty(entry)
+  // Multiply the confidence tier so the stale/instruction penalty only breaks
+  // ties inside a tier and never lets a penalized user-confirmed card lose to a
+  // fresh unconfirmed inference.
+  const rank = (entry: MemoryEntry): number => CONFIDENCE_PRECEDENCE[entry.confidence] * 10 + penalty(entry)
   const select = (pool: readonly Choice[]): Choice => {
     let best = pool[0]!
     for (const candidate of pool.slice(1)) {
@@ -225,6 +228,32 @@ export function resolveEffective(entries: readonly MemoryEntry[], context: Resol
   }
   groups.sort((left, right) => SCOPE_PRECEDENCE[left.effective.scope] - SCOPE_PRECEDENCE[right.effective.scope])
   return { groups, excluded }
+}
+
+/** One card paired with the tier that holds it. */
+export interface TieredMemoryEntry {
+  readonly tier: MemoryTier
+  readonly entry: MemoryEntry
+}
+
+/**
+ * Resolve the effective card per group over tiered entries, dropping cards that
+ * violate their tier's scope first.
+ *
+ * Injection, the arbitration console, and both consolidator prompts must agree
+ * on what is in force; sharing this entry point keeps a scope-violating hand
+ * edit from winning in one view and disappearing in another.
+ */
+export function resolveTieredEffective(
+  tiered: readonly TieredMemoryEntry[],
+  context: ResolutionContext = {},
+): ResolutionResult {
+  return resolveEffective(
+    tiered
+      .filter(({ tier, entry }) => !detectScopeViolation(entry, tier))
+      .map(({ entry }) => entry),
+    context,
+  )
 }
 
 /**

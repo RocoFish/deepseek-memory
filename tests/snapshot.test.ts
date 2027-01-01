@@ -12,6 +12,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -27,6 +28,10 @@ import { createMemoryTools } from '../src/tools.ts'
 import { configFixture } from './fixtures.ts'
 
 const config = configFixture()
+
+/** Export card file names are derived from a hash of the id, never the id itself. */
+const exportedCardPath = (id: string): string =>
+  `cards/${createHash('sha256').update(id, 'utf8').digest('hex').slice(0, 16)}.md`
 
 function sandbox(overrides: Partial<MemoryConfig> = {}): { root: string; home: string; cwd: string; runtime: MemoryRuntime; cleanup: () => void } {
   const root = mkdtempSync(join(tmpdir(), 'memory-snap-'))
@@ -141,21 +146,23 @@ test('a markdown bundle verifies, and a deleted card file is a located failure',
       scopes: ['project'],
     })
     writeBundle(dest, bundle, false)
+    const pathA = exportedCardPath(cardA.entry.id)
+    const pathB = exportedCardPath(cardB.entry.id)
     assert.ok(existsSync(join(dest, 'INDEX.md')))
-    assert.ok(existsSync(join(dest, 'cards', `${cardA.entry.id}.md`)))
+    assert.ok(existsSync(join(dest, ...pathA.split('/'))))
 
     const verified = verifyExport(dest)
     assert.ok(verified.ok, `bundle must verify: ${JSON.stringify(verified)}`)
 
-    rmSync(join(dest, 'cards', `${cardA.entry.id}.md`))
+    rmSync(join(dest, ...pathA.split('/')))
     const broken = verifyExport(dest)
     assert.equal(broken.ok, false)
-    assert.deepEqual(broken.missing, [`cards/${cardA.entry.id}.md`], 'the manifest locates exactly the missing card')
+    assert.deepEqual(broken.missing, [pathA], 'the manifest locates exactly the missing card')
 
     // A tampered card fails its hash even though the file exists.
-    writeFileSync(join(dest, 'cards', `${cardB.entry.id}.md`), 'tampered\n')
+    writeFileSync(join(dest, ...pathB.split('/')), 'tampered\n')
     const tampered = verifyExport(dest)
-    assert.deepEqual(tampered.mismatched, [`cards/${cardB.entry.id}.md`])
+    assert.deepEqual(tampered.mismatched, [pathB])
     rmSync(dest, { recursive: true, force: true })
   } finally { box.cleanup() }
 })
@@ -192,7 +199,7 @@ test('credential-shaped strings are masked in exports and counted in the manifes
     })
     const manifest = JSON.parse(bundle.files.find(file => file.path === 'MANIFEST.json')!.data.toString('utf8'))
     assert.deepEqual(manifest.redaction, [{ label: 'github-token', count: 1 }])
-    const cardFile = bundle.files.find(file => file.path === `cards/${leaked.entry.id}.md`)!
+    const cardFile = bundle.files.find(file => file.path === exportedCardPath(leaked.entry.id))!
     assert.ok(!cardFile.data.toString('utf8').includes('ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789'))
     // INDEX.md prints the view's unredacted texts — the leak there is the
     // same leak, so it must be masked too.
@@ -504,7 +511,7 @@ test('memory_arbitrate merge creates the merged card and supersedes its sources'
 test('a restore rejected mid-way rolls the cache back and leaves disk untouched', async () => {
   const box = sandbox()
   try {
-    const base = await addEntry(box.runtime, 'project', { text: 'base fact', origin: 'user', now: 1 })
+    await addEntry(box.runtime, 'project', { text: 'base fact', origin: 'user', now: 1 })
     const snapshot = loadSnapshot(box.runtime, createSnapshot(box.runtime, 'manual', 'test', 2000).id)
     const post = await addEntry(box.runtime, 'project', { text: 'post-snapshot fact', origin: 'user', now: 3000 })
 
@@ -529,7 +536,7 @@ test('a restore rejected mid-way rolls the cache back and leaves disk untouched'
     const before = readFileSync(storeFile, 'utf8')
     await assert.rejects(
       () => applyRestore(box.runtime, snapshot, [
-        { tier: 'project', id: base.id, direction: 'add' },
+        { tier: 'project', id: post.id, direction: 'remove' },
         { tier: 'project', id: 'missing-id', direction: 'modify' },
       ], 5000),
       /holds no missing-id/,

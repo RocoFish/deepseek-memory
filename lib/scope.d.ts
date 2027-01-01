@@ -72,6 +72,20 @@ export interface ResolutionResult {
  * @param context - what the current session is about.
  */
 export declare function resolveEffective(entries: readonly MemoryEntry[], context?: ResolutionContext): ResolutionResult;
+/** One card paired with the tier that holds it. */
+export interface TieredMemoryEntry {
+    readonly tier: MemoryTier;
+    readonly entry: MemoryEntry;
+}
+/**
+ * Resolve the effective card per group over tiered entries, dropping cards that
+ * violate their tier's scope first.
+ *
+ * Injection, the arbitration console, and both consolidator prompts must agree
+ * on what is in force; sharing this entry point keeps a scope-violating hand
+ * edit from winning in one view and disappearing in another.
+ */
+export declare function resolveTieredEffective(tiered: readonly TieredMemoryEntry[], context?: ResolutionContext): ResolutionResult;
 /**
  * Detect a card stored in a tier that has no business holding it.
  *

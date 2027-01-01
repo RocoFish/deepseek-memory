@@ -5,6 +5,10 @@ export { redactSecrets } from './secrets.ts';
 export type { SecretReport as RedactionReport } from './secrets.ts';
 /** Bumped when the export shape changes. */
 export declare const EXPORTER_VERSION = "1";
+/** Refuse to read an export member larger than this during verification. */
+export declare const MAX_EXPORT_MEMBER_BYTES: number;
+/** Refuse to read a MANIFEST.json larger than this during verification. */
+export declare const MAX_MANIFEST_BYTES: number;
 /** Which scopes landed in the export, and which tiers supplied them. */
 export interface ExportSelection {
     readonly entries: readonly MemoryEntry[];
